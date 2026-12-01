@@ -845,10 +845,14 @@ export class BiologyMmStudioStore {
     }
   }
 
-  togglePlay(): void {
-    const next = !this.state.isPlaying;
+  setPlaying(playing: boolean): void {
+    const next = Boolean(playing);
     this.setState({ isPlaying: next });
     this.sendWsCommand({ action: next ? 'play' : 'pause' });
+  }
+
+  togglePlay(): void {
+    this.setPlaying(!this.state.isPlaying);
   }
 
   async step(n = 1): Promise<void> {

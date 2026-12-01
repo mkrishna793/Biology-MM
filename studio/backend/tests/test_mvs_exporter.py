@@ -222,3 +222,19 @@ def test_all_channels_and_palettes_and_invalid_inputs():
         export_mvsj(session, channel="nonexistent-channel")
     with pytest.raises(ValueError):
         export_mvsj(session, palette="nonexistent-palette")
+
+
+def test_non_crystallographic_omits_unit_cell_metadata():
+    from trium_studio.tryte_tiles import TryteTileFullAtomSession
+
+    pos_nm = np.array([[-0.5, -0.4, -0.3], [0.4, 0.3, 0.2], [0.55, 0.3, 0.2]], dtype=np.float32)
+    sim = TryteTileFullAtomSession(
+        positions_nm=pos_nm,
+        atomic_numbers=["C", "N", "O"],
+        bonds=[(0, 1), (1, 2)],
+        structure_metadata={"crystallographic": False, "title": "NonCrystalProtein"},
+    )
+    cif = build_mmcif_from_session(sim)
+    assert "_atom_site.Cartn_x" in cif
+    assert "_cell.length_a" not in cif
+    assert "_symmetry.space_group_name_H-M" not in cif

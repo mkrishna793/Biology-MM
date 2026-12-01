@@ -107,21 +107,28 @@ def build_mmcif_from_session(session, channel: Optional[str] = None) -> str:
             except Exception:
                 scalars = None
 
+    is_crystal = bool(meta.get("crystallographic")) if isinstance(meta, dict) else False
+    is_nonperiodic_session = hasattr(session, "_is_periodic_box") and (not bool(getattr(session, "_is_periodic_box", False)))
+    has_explicit_noncrystal = isinstance(meta, dict) and ("crystallographic" in meta) and (not bool(meta["crystallographic"]))
+    emit_cell = is_crystal or (not is_nonperiodic_session and not has_explicit_noncrystal)
+
     lines: List[str] = [
         "data_biology_mm",
         "#",
-        f"_cell.length_a           {len_a:.6f}",
-        f"_cell.length_b           {len_b:.6f}",
-        f"_cell.length_c           {len_c:.6f}",
-        f"_cell.angle_alpha        {alpha:.6f}",
-        f"_cell.angle_beta         {beta:.6f}",
-        f"_cell.angle_gamma        {gamma:.6f}",
-        "_symmetry.space_group_name_H-M   'P 1'",
-        "#",
     ]
+    if emit_cell:
+        lines.extend([
+            f"_cell.length_a           {len_a:.6f}",
+            f"_cell.length_b           {len_b:.6f}",
+            f"_cell.length_c           {len_c:.6f}",
+            f"_cell.angle_alpha        {alpha:.6f}",
+            f"_cell.angle_beta         {beta:.6f}",
+            f"_cell.angle_gamma        {gamma:.6f}",
+            "_symmetry.space_group_name_H-M   'P 1'",
+            "#",
+        ])
 
     # Resolve per-active-slot mmCIF annotation fields (supporting both Mol* extract keys and structure_loader keys)
-    is_crystal = bool(meta.get("crystallographic")) if isinstance(meta, dict) else False
     meta_group = meta.get("group_pdb") if isinstance(meta, dict) else None
     meta_atom = (meta.get("atom_id") or meta.get("atom_names")) if isinstance(meta, dict) else None
     meta_comp = (meta.get("comp_id") or meta.get("res_names")) if isinstance(meta, dict) else None

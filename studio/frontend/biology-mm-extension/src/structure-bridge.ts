@@ -392,8 +392,9 @@ export class BiologyMmStructureBridge {
         this.attachScalars(this.baseModel, initialScalars);
       }
 
+      const hasUnitCell = cifText.includes('_cell.length_a');
       const presetRes = await this.plugin.builders.structure.hierarchy.applyPreset(liveTrajSel, 'default', {
-        showUnitcell: true,
+        showUnitcell: hasUnitCell,
       });
 
       this.structureRef = presetRes?.structureProperties?.ref ?? presetRes?.structure?.ref;

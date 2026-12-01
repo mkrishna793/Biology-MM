@@ -295,20 +295,22 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
         <ControlRow
           label="AlphaFold"
           control={
-            <div style={{ display: 'flex', gap: '4px' }}>
+            <div className="bmm-msp-inline-group">
               <input
                 type="text"
                 className="msp-form-control"
+                aria-label="AlphaFold UniProt ID"
                 placeholder="UniProt ID (e.g. P69905)"
                 value={this.state.alphafoldId}
                 onChange={(e: ChangeEvent<HTMLInputElement>) =>
                   this.setState({ alphafoldId: e.target.value })
                 }
                 disabled={snap.isBusy}
-                style={{ flex: 1, minWidth: 0 }}
+                style={{ flex: 1, minWidth: '80px' }}
               />
               <Button
                 inline
+                className="bmm-btn-compact"
                 onClick={() =>
                   void store.fetchAlphaFoldStructure(this.state.alphafoldId, {
                     mode: this.state.importMode,

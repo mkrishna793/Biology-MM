@@ -356,23 +356,39 @@ export class BiologyMmStreamController {
       nAtoms > BiologyMmStreamController.COMPACT_SCAFFOLD_ATOM_THRESHOLD;
     this.preserveExternalScaffold = preserveExternal;
 
-    // Hide external static Mol* structures for standard sessions so they do not overlap with
-    // the live simulation stream, but preserve external assemblies (e.g. 40M viral capsids)
-    // as rigid-scaffold visual context during symmetry-compact / >250k multiscale sessions.
+    // Remove external static Mol* structures for standard sessions so they do not double-render
+    // or show duplicate structures in the hierarchy, while preserving external assemblies
+    // (e.g. 40M viral capsids) during symmetry-compact / >250k multiscale sessions.
     if (!preserveExternal) {
       const hierarchy = this.plugin.managers?.structure?.hierarchy;
       if (hierarchy) {
-        const currentStructures = hierarchy.current.structures;
-        const external = currentStructures.filter((s) => s.cell.transform.ref !== this.structureBridge.liveStructureRef);
+        const external = hierarchy.current.structures.filter(
+          (s) => s.cell.transform.ref !== this.structureBridge.liveStructureRef,
+        );
         if (external.length > 0) {
-          const isBusy = this.plugin.state.data.behaviors.isUpdating.value || Boolean((this.plugin.state.data as any).inTransaction);
+          const removeExternal = async () => {
+            try {
+              if (typeof hierarchy.remove === 'function') {
+                await hierarchy.remove(external, false);
+              } else {
+                hierarchy.toggleVisibility(external, 'hide');
+              }
+            } catch {
+              hierarchy.toggleVisibility(external, 'hide');
+            }
+          };
+          const isBusy =
+            this.plugin.state.data.behaviors.isUpdating.value ||
+            Boolean((this.plugin.state.data as any).inTransaction);
           if (!isBusy) {
-            hierarchy.toggleVisibility(external, 'hide');
+            await removeExternal();
           } else {
             queueMicrotask(() => {
-              const stillBusy = this.plugin.state.data.behaviors.isUpdating.value || Boolean((this.plugin.state.data as any).inTransaction);
+              const stillBusy =
+                this.plugin.state.data.behaviors.isUpdating.value ||
+                Boolean((this.plugin.state.data as any).inTransaction);
               if (!this.disposed && !stillBusy) {
-                hierarchy.toggleVisibility(external, 'hide');
+                void removeExternal();
               }
             });
           }
