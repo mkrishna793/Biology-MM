@@ -140,6 +140,7 @@ export class BiologyMmTelemetryControls extends CollapsableControls<CollapsableP
     const atom = snap.pickedAtom;
 
     const energies = snap.metricHistory.map((h) => h.total_energy);
+    const maxForces = snap.metricHistory.map((h) => h.max_force ?? 0);
     const temps = snap.metricHistory.map((h) => h.temperature_K);
 
     const health = resolveHealthStatus(m);
@@ -330,6 +331,19 @@ export class BiologyMmTelemetryControls extends CollapsableControls<CollapsableP
                   stroke="#2f6c9a"
                   strokeWidth="1.5"
                   points={buildSparklinePoints(temps, 120, 28)}
+                />
+              )}
+            </svg>
+          </div>
+          <div className="bmm-msp-spark-box">
+            <span>Max |F|</span>
+            <svg viewBox="0 0 120 28" className="bmm-msp-spark-svg" aria-label="Max Force Sparkline">
+              {maxForces.length > 0 && (
+                <polyline
+                  fill="none"
+                  stroke="#a63d40"
+                  strokeWidth="1.5"
+                  points={buildSparklinePoints(maxForces, 120, 28)}
                 />
               )}
             </svg>

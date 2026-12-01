@@ -82,6 +82,23 @@ from .openff_amber_bridge import (
     parse_alphafold_plddt,
 )
 from .parameters import CustomPotential, ParameterEncoder, ParameterSpec
+from .phase4_polarization_npt import (
+    MolecularMCBarostat,
+    TholePolarizationModel,
+    VirtualSite,
+    infer_molecules,
+    place_virtual_sites,
+    redistribute_virtual_site_forces,
+    scale_molecular_coordinates,
+)
+from .phase5_alchemical import (
+    AlchemicalNonbondedFactor,
+    AlchemicalSchedule,
+    estimate_bar,
+    estimate_fep,
+    estimate_mbar,
+    estimate_ti,
+)
 from .simulation import Simulation, SimulationConfig, SimulationResult
 from .uf3_mlmm import HybridMLMMActiveSite, UF3Result, UF3SplinePotential
 from .trajectory_io import (
@@ -102,6 +119,19 @@ __version__ = "3.1.0"
 __all__ = [
     "ATLASFlexibilityReport",
     "ActiveZoneBondedTopology",
+    "AlchemicalNonbondedFactor",
+    "AlchemicalSchedule",
+    "MolecularMCBarostat",
+    "TholePolarizationModel",
+    "VirtualSite",
+    "estimate_bar",
+    "estimate_fep",
+    "estimate_mbar",
+    "estimate_ti",
+    "infer_molecules",
+    "place_virtual_sites",
+    "redistribute_virtual_site_forces",
+    "scale_molecular_coordinates",
     "OBC2ImplicitSolvent",
     "apply_hydrogen_mass_repartitioning",
     "build_bonded_topology_from_bonds",

@@ -32,6 +32,7 @@ from biology_mm import (
     fetch_alphafold_entry,
     parse_alphafold_plddt_any,
 )
+from biology_mm.command_bus import TriumCommand, TriumCommandBus
 
 from .cif_builder import build_mmcif_from_session
 from .engine_core import (
@@ -1581,6 +1582,104 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
         if hasattr(record.session, "enable_hmr"):
             return record.session.enable_hmr(enabled=enabled, h_mass_amu=h_mass_amu)
         return {"hmr_enabled": False, "dt_ps": float(getattr(record.session, "dt", 0.002))}
+
+    @application.post("/api/sessions/{sid}/alchemical-eval")
+    async def evaluate_session_alchemical(sid: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Evaluate Phase 5 Beutler soft-core alchemical energy & dU/dλ for a subset of atom indices."""
+        from biology_mm.phase5_alchemical import AlchemicalNonbondedFactor, AlchemicalSchedule
+        record = _require_session(manager, sid)
+        sim = record.session
+        atom_indices = [int(i) for i in payload.get("atom_indices", [])]
+        lam = float(payload.get("lambda", 0.5))
+        schedule_kind = str(payload.get("schedule", "staged_decouple"))
+        pos = np.asarray(sim.positions, dtype=np.float64)
+        n = int(pos.shape[0])
+        mask = np.zeros(n, dtype=bool)
+        for idx in atom_indices:
+            if 0 <= idx < n:
+                mask[idx] = True
+        sig = np.full(n, 0.34, dtype=np.float64)
+        eps = np.full(n, 0.50, dtype=np.float64)
+        charges = np.asarray(getattr(sim, "charges", np.zeros(n)), dtype=np.float64)[:n]
+        box_d = np.diag(np.asarray(sim.box_H, dtype=np.float64)) if hasattr(sim, "box_H") else None
+        fac = AlchemicalNonbondedFactor(
+            mask, sig, eps, charges=charges, box_diag_nm=box_d,
+            schedule=AlchemicalSchedule(schedule_kind),
+        )
+        res = fac.evaluate(pos, lam=lam)
+        return {
+            "session_id": sid,
+            "lambda": lam,
+            "schedule": schedule_kind,
+            "n_alchemical_atoms": int(np.sum(mask)),
+            "energy_kj_mol": float(res["energy_kj_mol"]),
+            "energy_lj_kj_mol": float(res["energy_lj_kj_mol"]),
+            "energy_elec_kj_mol": float(res["energy_elec_kj_mol"]),
+            "dU_dlam_lj": float(res["dU_dlam_lj"]),
+            "dU_dlam_elec": float(res["dU_dlam_elec"]),
+            "dU_dlam": float(res["dU_dlam"]),
+        }
+
+    command_bus = TriumCommandBus()
+
+    def _handle_run(cmd: TriumCommand, sim: Any) -> Dict[str, Any]:
+        n_steps = int(cmd.args[0]) if cmd.args else int(cmd.kwargs.get("steps", 10))
+        return sim.step(max(1, min(n_steps, 5000)))
+
+    def _handle_steer(cmd: TriumCommand, sim: Any) -> Dict[str, Any]:
+        return sim.steer(
+            temperature=cmd.kwargs.get("temp", cmd.kwargs.get("temperature")),
+            efield_z=cmd.kwargs.get("efield_z"),
+            gcmc_mu=cmd.kwargs.get("gcmc_mu"),
+            strain_rate=cmd.kwargs.get("strain_rate"),
+            active_channel=cmd.kwargs.get("channel"),
+        )
+
+    def _handle_refine(cmd: TriumCommand, sim: Any) -> Dict[str, Any]:
+        if hasattr(sim, "relax_clashes"):
+            return sim.relax_clashes(max_steps=int(cmd.kwargs.get("steps", 40)))
+        return sim.minimize()
+
+    def _handle_factor(cmd: TriumCommand, sim: Any) -> Dict[str, Any]:
+        solvent = cmd.kwargs.get("implicit_solvent")
+        if solvent is not None and hasattr(sim, "enable_implicit_solvent"):
+            return sim.enable_implicit_solvent(str(solvent), salt_molar=float(cmd.kwargs.get("salt", 0.15)))
+        return {"metrics": sim.get_metrics()}
+
+    def _handle_export(cmd: TriumCommand, sim: Any) -> Dict[str, Any]:
+        fmt = (cmd.args[0] if cmd.args else str(cmd.kwargs.get("format", "pdb"))).lower()
+        return {"format": fmt, "ready": True}
+
+    command_bus.register("run", _handle_run)
+    command_bus.register("steer", _handle_steer)
+    command_bus.register("refine", _handle_refine)
+    command_bus.register("factor", _handle_factor)
+    command_bus.register("export", _handle_export)
+
+    @application.post("/api/command")
+    async def execute_unified_command(payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Phase 6.3 Unified Typed Command Bus endpoint (logs reproducible .trium script)."""
+        sid = str(payload.get("session_id") or "")
+        cmd_text = str(payload.get("command") or "").strip()
+        if not cmd_text:
+            raise HTTPException(status_code=400, detail="Missing 'command' string")
+        rec = _require_session(manager, sid)
+        try:
+            return command_bus.dispatch(cmd_text, context=rec.session, session_id=sid)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except NotImplementedError as e:
+            raise HTTPException(status_code=501, detail=str(e))
+
+    @application.get("/api/sessions/{sid}/script.trium")
+    async def get_session_trium_script(sid: str):
+        """Download reproducible .trium command log for the session."""
+        _require_session(manager, sid)
+        return PlainTextResponse(
+            content=command_bus.export_script(sid),
+            media_type="text/plain",
+            headers={"Content-Disposition": f'attachment; filename="biology-mm-{sid}.trium"'},
+        )
 
     index_html = resolved_dist / "index.html"
     if index_html.is_file():

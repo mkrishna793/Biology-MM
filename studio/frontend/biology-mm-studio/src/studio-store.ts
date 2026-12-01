@@ -1393,6 +1393,32 @@ export class BiologyMmStudioStore {
     }
   }
 
+  async executeCommand(command: string): Promise<boolean> {
+    const sid = this.state.sessionId;
+    const trimmed = command.trim();
+    if (!sid || !trimmed) return false;
+    this.setState({ isBusy: true, error: null });
+    try {
+      const res = await fetchJson<{ ok: boolean; verb: string; result?: any }>('/api/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sid, command: trimmed }),
+      });
+      if (res.result && typeof res.result === 'object' && 'health_status' in res.result) {
+        this.pushMetrics(res.result as SimulationMetrics);
+      } else {
+        const m = await fetchJson<SimulationMetrics>(`/api/sessions/${encodeURIComponent(sid)}/metrics`);
+        this.pushMetrics(m);
+      }
+      return true;
+    } catch (err) {
+      this.setState({ error: err instanceof Error ? err.message : 'Command execution failed' });
+      return false;
+    } finally {
+      this.setState({ isBusy: false });
+    }
+  }
+
   async inspectAtom(index: number): Promise<void> {
     const sid = this.state.sessionId;
     if (!sid) return;

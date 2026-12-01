@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/trium-rpmd",
+    "crates/trium-xtb",
+    "crates/trium-nonadiabatic",
+    "crates/trium-spin",
+    "crates/trium-quantum-ffi",
+]

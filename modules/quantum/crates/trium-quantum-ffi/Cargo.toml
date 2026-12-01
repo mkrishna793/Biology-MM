@@ -1,0 +1,14 @@
+[package]
+name = "trium-quantum-ffi"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "trium_quantum"
+crate-type = ["cdylib"]
+
+[dependencies]
+trium-rpmd = { path = "../trium-rpmd" }
+trium-xtb = { path = "../trium-xtb" }
+trium-nonadiabatic = { path = "../trium-nonadiabatic" }
+trium-spin = { path = "../trium-spin" }

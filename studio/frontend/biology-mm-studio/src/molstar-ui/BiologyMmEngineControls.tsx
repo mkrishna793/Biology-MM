@@ -18,6 +18,7 @@ interface EngineControlsState extends CollapsableState {
   importMode: SimulationMode;
   tempInput: string;
   alphafoldId: string;
+  commandInput: string;
   scaleNx: string;
   scaleNy: string;
   scaleNz: string;
@@ -106,6 +107,7 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
       importMode: 'metal_verlet',
       tempInput: '300',
       alphafoldId: '',
+      commandInput: '',
       scaleNx: '2',
       scaleNy: '2',
       scaleNz: '2',
@@ -880,6 +882,46 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
                 title="Export companion .pdb topology for VMD/MDAnalysis/ChimeraX"
               >
                 .PDB
+              </Button>
+            </div>
+          }
+        />
+
+        <ControlRow
+          label="Command"
+          control={
+            <div className="bmm-msp-inline-group">
+              <input
+                type="text"
+                className="msp-form-control"
+                aria-label="Unified Command Bus"
+                placeholder="run 50 | steer temp=310"
+                value={this.state.commandInput}
+                onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                  this.setState({ commandInput: e.target.value })
+                }
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && this.state.commandInput.trim()) {
+                    void store.executeCommand(this.state.commandInput);
+                    this.setState({ commandInput: '' });
+                  }
+                }}
+                disabled={!snap.sessionId || snap.isBusy}
+                style={{ flex: 1, minWidth: '80px' }}
+              />
+              <Button
+                inline
+                className="bmm-btn-compact"
+                onClick={() => {
+                  if (this.state.commandInput.trim()) {
+                    void store.executeCommand(this.state.commandInput);
+                    this.setState({ commandInput: '' });
+                  }
+                }}
+                disabled={!snap.sessionId || snap.isBusy || !this.state.commandInput.trim()}
+                title="Execute via Unified Typed Command Bus (logged to .trium script)"
+              >
+                Go
               </Button>
             </div>
           }
