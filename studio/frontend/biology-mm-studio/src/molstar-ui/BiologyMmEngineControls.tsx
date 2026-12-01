@@ -21,6 +21,8 @@ interface EngineControlsState extends CollapsableState {
   scaleNx: string;
   scaleNy: string;
   scaleNz: string;
+  quickCmd: string;
+  quickCmdStatus: string;
   efieldInput: string;
   focusCenterX: string;
   focusCenterY: string;
@@ -107,6 +109,8 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
       scaleNx: '2',
       scaleNy: '2',
       scaleNz: '2',
+      quickCmd: '',
+      quickCmdStatus: '',
       efieldInput: '0',
       focusCenterX: '0.0',
       focusCenterY: '0.0',
@@ -1020,6 +1024,30 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
             </button>
           ))}
         </div>
+
+        <div style={{ display: 'flex', gap: '4px', marginBottom: '6px' }}>
+          <input
+            type="text"
+            className="msp-form-control"
+            placeholder="PyMOL> af P69905 | gbsa on | hmr on | temp 350 | scale 2 | zoom"
+            value={this.state.quickCmd}
+            onChange={(e: ChangeEvent<HTMLInputElement>) => this.setState({ quickCmd: e.target.value })}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && this.state.quickCmd.trim()) {
+                const text = this.state.quickCmd;
+                this.setState({ quickCmd: '' });
+                void store.runQuickCommand(text).then((msg) => this.setState({ quickCmdStatus: msg }));
+              }
+            }}
+            style={{ flex: 1, fontFamily: 'monospace', fontSize: '11px' }}
+            title="PyMOL-style command bar: af <UniProt>, gbsa on/off, hmr on/off, temp <K>, scale <n>, step <N>, export dcd|xtc|pdb, zoom"
+          />
+        </div>
+        {this.state.quickCmdStatus && (
+          <div style={{ fontSize: '10px', opacity: 0.78, marginBottom: '4px', fontFamily: 'monospace' }}>
+            {this.state.quickCmdStatus}
+          </div>
+        )}
 
         {this.state.activeTab === 'prep' && this.renderPrepTab(store)}
         {this.state.activeTab === 'scale' && this.renderScaleTab(store)}

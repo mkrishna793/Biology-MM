@@ -1,13 +1,13 @@
 # Biology-MM — Open-Science Atomic Simulation & Interactive 3D Workbench
 
-[![Release](https://img.shields.io/badge/release-v3.0.0-blue.svg)](https://github.com/mkrishna793/Biology-MM/releases/tag/v3.0.0)
+[![Release](https://img.shields.io/badge/release-v3.1.0-blue.svg)](https://github.com/mkrishna793/Biology-MM/releases/tag/v3.1.0)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Formal Proofs](https://img.shields.io/badge/Lean%204%20%2B%20Rocq-0%20sorryAx-purple.svg)](lean/)
 [![Benchmarks](https://img.shields.io/badge/Benchmarks-HECBioSim%20%7C%20MPI%20GROMACS%20%7C%20LAMMPS-orange.svg)](validation/COMPETITIVE_BENCHMARK_REPORT.md)
 
 **Biology-MM** is an open-science, formally grounded molecular dynamics and materials physics platform built to **democratize multi-million-atom atomic simulation**. Instead of requiring multi-GPU supercomputers or closed commercial toolchains, Biology-MM lets scientists, students, and researchers simulate **biology, chemistry, and condensed-matter physics** atom-by-atom on a single laptop — and watch every atom, bond, force vector, and electrostatic field evolve live in the browser.
 
-> **Production-Ready & Community-Driven:** Biology-MM v3.0.0 is production-ready across our native Metal/CPU kernels, Python SDK, and WebGL2 Studio. If you encounter any issue in the UI or in a simulation, please [open a GitHub Issue](https://github.com/mkrishna793/Biology-MM/issues) with your structure/parameters so we can fix it promptly.
+> **Production-Ready & Community-Driven:** Biology-MM v3.1.0 is production-ready across our native Metal/CPU kernels, Python SDK, and WebGL2 Studio. If you encounter any issue in the UI or in a simulation, please [open a GitHub Issue](https://github.com/mkrishna793/Biology-MM/issues) with your structure/parameters so we can fix it promptly.
 
 ---
 
@@ -56,7 +56,9 @@ Biology-MM solves this with four architectural innovations:
 2. **Symmetry-Compact Multiscale Engine (`0.05 B/atom`):** For viral capsids and crystalline assemblies (`40,000,000` atoms), stores only the asymmetric unit + $4\times 4$ transforms (`1.82 MB` total RAM — **`3,519×` memory reduction** vs. `7,340 MB` float64).
 3. **Apple Metal GPU-Resident Batched Verlet (`3,484 ns/day` @ 2 fs | `6,969 ns/day` @ 4 fs HMR on a 216-atom unbonded LJ fluid micro-benchmark):** Executes 1,000+ symplectic Velocity-Verlet steps inside a single Metal command buffer with zero Python/CPU overhead (`0.0496 ms/step`).
 4. **Formally Verified Mechanics (`0 sorryAx`):** Exact centroid/residual-moment factorization (`Harmonic.lean`) and Velocity-Verlet Shadow Hamiltonian invariants (`Shadow.lean`) are machine-checked in **Lean 4** and **Rocq**, with **HMC Metropolis Shadow-$H$ guards** preventing energy blowups during interactive steering.
-5. **AlphaFold DB (`pLDDT` + `PAE`) & ATLAS Flexibility Pipeline (`v3.0.0`):** Fetches predicted structures and `PAE JSON` directly by UniProt ID, partitions rigid domains vs. flexible inter-domain hinges (`cluster_pae_domains`), automatically focuses the Metal All-Atom zone on low-`pLDDT` loops/hinges, and applies smooth confidence-weighted restraints with active-zone C¹-smooth DSF electrostatics.
+5. **AlphaFold DB (`pLDDT` + `PAE`) & ATLAS Flexibility Pipeline:** Fetches predicted structures and `PAE JSON` directly by UniProt ID, partitions rigid domains vs. flexible inter-domain hinges (`cluster_pae_domains`), automatically focuses the Metal All-Atom zone on low-`pLDDT` loops/hinges, and applies smooth confidence-weighted restraints with active-zone C¹-smooth DSF electrostatics.
+6. **AMBER/OpenFF Bonded Physics, Analytical SETTLE, HMR & Fast OBC2 GBSA Implicit Solvent:** Active All-Atom focus zones evaluate exact harmonic bonds, harmonic angles, Blondel–Karplus periodic proper torsions, AMBER/OpenFF 1–4 nonbonded scaling (`0.5×` LJ, `1/1.2×` Coulomb), analytical Miyamoto–Kollman SETTLE rigid waters, mass-conserving HMR (`4 fs`), and vectorized OBC2 Generalized Born + ACE nonpolar implicit solvent.
+7. **UF3 Spline MLIP, Hybrid ML/MM, PyMOL Command Bar & Optional PyMOL Bridge (`v3.1.0`):** Exact 2-body + 3-body cubic-spline UF3 potentials (`uf3_mlmm.py`), `HybridMLMMActiveSite` embedding for reactive/catalytic regions, Apple Metal OBC2 Born-radii kernel (`trium_gpu_metal.mm`), a PyMOL-style quick command bar (`af P69905`, `gbsa on`, `hmr on`, `scale 2`) inside Mol\* Studio, and an optional standalone PyMOL live-stream plugin (`studio/pymol_bridge/biology_mm_pymol_plugin.py`).
 
 ---
 
@@ -190,7 +192,7 @@ For full Python SDK tutorials, see [`OPEN_SCIENCE_QUICKSTART.md`](OPEN_SCIENCE_Q
 ## Running Verification Tests
 ```bash
 # Python Open-Science & Studio End-to-End Tests
-PYTHONPATH="python:studio/backend" pytest studio/backend/tests/test_alphafold_v26.py studio/backend/tests/test_open_science_v2.py studio/backend/tests/test_tryte_tiles_and_full_atom.py studio/backend/tests/test_backend_api.py -q
+PYTHONPATH="python:studio/backend" pytest studio/backend/tests/test_phase3_v31.py studio/backend/tests/test_biomolecular_ff_v30.py studio/backend/tests/test_alphafold_v26.py studio/backend/tests/test_open_science_v2.py studio/backend/tests/test_tryte_tiles_and_full_atom.py studio/backend/tests/test_backend_api.py -q
 
 # AlphaFold PAE/pLDDT & ATLAS-Style Flexibility Validation
 PYTHONPATH="python:studio/backend" python3 validation/run_atlas_validation.py

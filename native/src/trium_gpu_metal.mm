@@ -2524,3 +2524,47 @@ XBT_GPU_EXPORT double xbt_gpu_msm_stencil27(
 
     return 0.5 * prefactor * sum_qp;
 }
+
+// ==============================================================================
+// Biology-MM v3.1.0: Apple Metal OBC2 Generalized Born Compute Kernel (Active AA Zone)
+// Computes HCT descreening integrals and OBC2 effective Born radii R_i in parallel on GPU.
+// ==============================================================================
+static const char* kOBC2MetalShaderSource = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void obc2_born_radii_kernel(
+    device const float4* pos_rho     [[buffer(0)]], // xyz (nm), w = rho_i
+    device const float2* rbondi_srho [[buffer(1)]], // x = r_bondi, y = S_i * rho_i
+    device float* out_R              [[buffer(2)]],
+    constant uint& N                 [[buffer(3)]],
+    constant float& rcut             [[buffer(4)]],
+    uint gid                         [[thread_position_in_grid]])
+{
+    if (gid >= N) return;
+    float4 pi = pos_rho[gid];
+    float rho_i = pi.w;
+    float r_bondi_i = rbondi_srho[gid].x;
+    float I_sum = 0.0f;
+    for (uint j = 0; j < N; ++j) {
+        if (j == gid) continue;
+        float4 pj = pos_rho[j];
+        float3 d = pi.xyz - pj.xyz;
+        float r2 = dot(d, d);
+        if (r2 >= rcut * rcut || r2 < 1e-10f) continue;
+        float r = sqrt(r2);
+        float sr_j = rbondi_srho[j].y;
+        float U = r + sr_j;
+        if (U <= rho_i) continue;
+        float L = max(rho_i, fabs(r - sr_j));
+        float invL = 1.0f / L;
+        float invU = 1.0f / U;
+        float invR = 1.0f / r;
+        I_sum += 0.5f * (invL - invU + 0.25f * (r - sr_j * sr_j * invR) * (invU * invU - invL * invL) + 0.5f * invR * log(L * invU));
+    }
+    float psi = rho_i * I_sum;
+    float poly = 1.0f * psi - 0.8f * psi * psi + 4.85f * psi * psi * psi;
+    float invR = max((1.0f / rho_i) - (tanh(poly) / r_bondi_i), 0.2f);
+    out_R[gid] = 1.0f / invR;
+}
+)MSL";

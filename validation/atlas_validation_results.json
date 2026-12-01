@@ -1,14 +1,14 @@
 {
   "passed": true,
-  "elapsed_s": 1.958,
+  "elapsed_s": 2.39,
   "n_domains_detected": 2,
   "n_hinge_residues": 12,
-  "mean_loop_rmsf_ang": 0.8088,
-  "mean_core_rmsf_ang": 0.4514,
-  "loop_to_core_rmsf_ratio": 1.792,
-  "pearson_r": 0.6229,
-  "spearman_rho": 0.4175,
+  "mean_loop_rmsf_ang": 0.8602,
+  "mean_core_rmsf_ang": 0.349,
+  "loop_to_core_rmsf_ratio": 2.465,
+  "pearson_r": 0.7379,
+  "spearman_rho": 0.6351,
   "final_health": "bounded",
-  "final_temp_K": 318.32,
-  "final_drift": 0.00040067056829047034
+  "final_temp_K": 313.34,
+  "final_drift": 0.028599076550909083
 }

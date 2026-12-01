@@ -167,8 +167,8 @@ class TestAlphaFoldAndDeepEngineV26(unittest.TestCase):
     def test_v3_scale_system_supercell_and_version(self) -> None:
         from biology_mm import __version__
         from trium_studio.app import STUDIO_VERSION
-        self.assertEqual(__version__, "3.0.0")
-        self.assertEqual(STUDIO_VERSION, "3.0.0")
+        self.assertEqual(__version__, "3.1.0")
+        self.assertEqual(STUDIO_VERSION, "3.1.0")
 
         app = create_app()
         client = TestClient(app)

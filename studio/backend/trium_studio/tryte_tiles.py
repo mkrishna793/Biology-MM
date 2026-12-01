@@ -30,6 +30,16 @@ import numpy as np
 from scipy.spatial import cKDTree
 from scipy.special import erfc
 
+from biology_mm.biomolecular_ff import (
+    ActiveZoneBondedTopology,
+    OBC2ImplicitSolvent,
+    apply_hydrogen_mass_repartitioning,
+    build_bonded_topology_from_bonds,
+    eval_14_scaled_nonbonded,
+    eval_harmonic_angles,
+    eval_periodic_torsions,
+    settle_positions,
+)
 from .engine_core import (
     KB_KJ_MOL_K,
     PHYSICS_CHANNEL_NAMES,
@@ -663,6 +673,9 @@ class TryteTileFullAtomSession:
         peano_levels: int = 6,
         max_history: int = 32,
         structure_metadata: Optional[Dict[str, Any]] = None,
+        use_amber_bonded: bool = True,
+        implicit_solvent: str = "none",
+        salt_molar: float = 0.15,
     ) -> None:
         self._lock = threading.RLock()
         self._rng = np.random.default_rng(202627)
@@ -785,6 +798,13 @@ class TryteTileFullAtomSession:
         self._plddt_restraint_k: Optional[np.ndarray] = None
         self._plddt_restraint_ref_nm: Optional[np.ndarray] = None
         self._alpha_dsf: float = 0.25
+        self._use_amber_bonded: bool = bool(use_amber_bonded)
+        self._implicit_solvent_mode: str = str(implicit_solvent or "none").strip().lower()
+        self._salt_molar: float = float(salt_molar)
+        self._aa_bonded_topo: Optional[ActiveZoneBondedTopology] = None
+        self._obc2_solvent: Optional[OBC2ImplicitSolvent] = None
+        self._hmr_masses: Optional[np.ndarray] = None
+        self._mlmm_active_site: Any = None
 
         # Simulation parameters
         self.mode: str = str(mode or "metal_verlet")
@@ -1252,7 +1272,7 @@ class TryteTileFullAtomSession:
         n = self.n_atoms
         if n == 0:
             return
-        masses = ELEMENT_LUT_MASS[self.atomic_numbers]
+        masses = self._hmr_masses if (self._hmr_masses is not None and self._hmr_masses.size == self.n_atoms) else ELEMENT_LUT_MASS[self.atomic_numbers]
         v_scale = np.sqrt(
             np.float32(self.k_b * max(1e-6, self.temperature)) / np.maximum(masses, np.float32(1e-6))
         )[:, None]
@@ -1274,16 +1294,16 @@ class TryteTileFullAtomSession:
             return
 
         pos_aa = self.positions_nm[idx].astype(np.float64)
-        box_diag = np.diag(self.box_H).astype(np.float64)
+        box_diag_enm = np.diag(self.box_H).astype(np.float64)
         use_pbc_enm = (
             self._is_periodic_box
             and n_aa == self.n_atoms
-            and np.all(box_diag > 2.0 * float(self._enm_cutoff_nm))
+            and np.all(box_diag_enm > 2.0 * float(self._enm_cutoff_nm))
         )
         if use_pbc_enm:
-            hi_box = np.nextafter(box_diag, 0.0)
-            pos_tree = np.minimum(np.mod(pos_aa, box_diag[None, :]), hi_box[None, :])
-            tree = cKDTree(pos_tree, boxsize=box_diag)
+            hi_box = np.nextafter(box_diag_enm, 0.0)
+            pos_tree = np.minimum(np.mod(pos_aa, box_diag_enm[None, :]), hi_box[None, :])
+            tree = cKDTree(pos_tree, boxsize=box_diag_enm)
         else:
             tree = cKDTree(pos_aa)
         pairs = tree.query_pairs(r=float(self._enm_cutoff_nm), output_type="ndarray")
@@ -1300,7 +1320,7 @@ class TryteTileFullAtomSession:
         jj_all = pairs[:, 1].astype(np.int32, copy=False)
         d = pos_aa[ii_all] - pos_aa[jj_all]
         if use_pbc_enm:
-            d -= np.round(d / box_diag[None, :]) * box_diag[None, :]
+            d -= np.round(d / box_diag_enm[None, :]) * box_diag_enm[None, :]
         r0 = np.sqrt(np.maximum(np.sum(d * d, axis=1), 0.0))
         valid = r0 > 1e-4
         ii = ii_all[valid]
@@ -1315,6 +1335,36 @@ class TryteTileFullAtomSession:
         keys = ii_all.astype(np.int64) * np.int64(n_aa) + jj_all.astype(np.int64)
         keys.sort()
         self._enm_pair_keys = keys
+
+        # Build v3.0 AMBER/OpenFF active-zone bonded topology (angles, proper torsions, 1-4 NB, SETTLE waters)
+        self._aa_bonded_topo = None
+        if self._use_amber_bonded and self._explicit_bonds.shape[0] > 0 and n_aa <= 4096:
+            inv_aa = {int(a): loc for loc, a in enumerate(idx)}
+            loc_bonds: List[Tuple[int, int]] = []
+            for bi_r, bj_r in self._explicit_bonds:
+                li = inv_aa.get(int(bi_r))
+                lj = inv_aa.get(int(bj_r))
+                if li is not None and lj is not None and li != lj:
+                    loc_bonds.append((li, lj))
+            if loc_bonds:
+                box_diag = np.diag(self.box_H).astype(np.float64) if bool(self.structure_metadata.get("crystallographic")) else None
+                self._aa_bonded_topo = build_bonded_topology_from_bonds(
+                    pos_aa,
+                    self.atomic_numbers[idx],
+                    loc_bonds,
+                    box_diag_nm=box_diag,
+                    k_angle_default=320.0,
+                    k_torsion_default=3.5,
+                )
+
+        # Build v3.0 OBC2 GBSA implicit solvent on active AA zone when requested
+        self._obc2_solvent = None
+        if self._implicit_solvent_mode == "obc2" and self._has_nonzero_charges and n_aa <= 1500:
+            self._obc2_solvent = OBC2ImplicitSolvent(
+                self.atomic_numbers[idx],
+                self.charges[idx],
+                salt_molar=self._salt_molar,
+            )
 
     def _get_active_nonbonded_pairs(
         self, pos_aa: np.ndarray, rc: float
@@ -1385,6 +1435,18 @@ class TryteTileFullAtomSession:
                     keep2 = ~is_ex2
                     cand_i = cand_i[keep2]
                     cand_j = cand_j[keep2]
+            if cand_i.size > 0 and self._aa_bonded_topo is not None and self._aa_bonded_topo.pair14_i.size > 0:
+                p14_lo = np.minimum(self._aa_bonded_topo.pair14_i, self._aa_bonded_topo.pair14_j).astype(np.int64)
+                p14_hi = np.maximum(self._aa_bonded_topo.pair14_i, self._aa_bonded_topo.pair14_j).astype(np.int64)
+                p14_k = np.unique(p14_lo * np.int64(n_aa) + p14_hi)
+                keys3 = cand_i.astype(np.int64) * np.int64(n_aa) + cand_j.astype(np.int64)
+                p3 = np.searchsorted(p14_k, keys3)
+                in_b3 = p3 < p14_k.size
+                is_14 = np.zeros(keys3.size, dtype=bool)
+                is_14[in_b3] = p14_k[p3[in_b3]] == keys3[in_b3]
+                keep3 = ~is_14
+                cand_i = cand_i[keep3]
+                cand_j = cand_j[keep3]
 
             self._nb_i = cand_i
             self._nb_j = cand_j
@@ -1450,9 +1512,9 @@ class TryteTileFullAtomSession:
             if self._enm_i.size > 0:
                 d_b = pos_aa[self._enm_i] - pos_aa[self._enm_j]
                 if self._is_periodic_box and n_aa == n:
-                    box_diag = np.diag(self.box_H).astype(np.float64)
-                    if np.all(box_diag > 2.0 * float(self._enm_cutoff_nm)):
-                        d_b -= np.round(d_b / box_diag[None, :]) * box_diag[None, :]
+                    box_diag_a1 = np.diag(self.box_H).astype(np.float64)
+                    if np.all(box_diag_a1 > 2.0 * float(self._enm_cutoff_nm)):
+                        d_b -= np.round(d_b / box_diag_a1[None, :]) * box_diag_a1[None, :]
                 r_b = np.sqrt(np.maximum(np.sum(d_b * d_b, axis=1), 1e-24))
                 dr = r_b - self._enm_r0.astype(np.float64)
                 r0_enm = self._enm_r0.astype(np.float64)
@@ -1552,6 +1614,47 @@ class TryteTileFullAtomSession:
                             u_tot += float(np.sum(u_coul))
                             self.virial += d_q.T @ f_coul
 
+            # A3b: v3.0 AMBER/OpenFF Active-Zone Harmonic Angles, Periodic Torsions & 1-4 Scaled NB
+            topo = self._aa_bonded_topo
+            if topo is not None and topo.n_atoms == n_aa:
+                box_d = np.diag(self.box_H).astype(np.float64) if bool(self.structure_metadata.get("crystallographic")) else None
+                if topo.angle_i.size > 0:
+                    u_ang, f_ang = eval_harmonic_angles(
+                        pos_aa, topo.angle_i, topo.angle_j, topo.angle_k,
+                        topo.angle_theta0, topo.angle_kf, box_diag_nm=box_d,
+                    )
+                    u_tot += u_ang
+                    f_aa += f_ang
+                if topo.dih_i.size > 0:
+                    u_dih, f_dih = eval_periodic_torsions(
+                        pos_aa, topo.dih_i, topo.dih_j, topo.dih_k, topo.dih_l,
+                        topo.dih_kphi, topo.dih_n, topo.dih_phase, box_diag_nm=box_d,
+                    )
+                    u_tot += u_dih
+                    f_aa += f_dih
+                if topo.pair14_i.size > 0:
+                    z_aa_14 = self.atomic_numbers[aa_idx]
+                    u_14, f_14 = eval_14_scaled_nonbonded(
+                        pos_aa, topo.pair14_i, topo.pair14_j,
+                        ELEMENT_LUT_SIGMA[z_aa_14].astype(np.float64),
+                        ELEMENT_LUT_EPSILON[z_aa_14].astype(np.float64),
+                        charges=self.charges[aa_idx].astype(np.float64) if self._has_nonzero_charges else None,
+                        box_diag_nm=box_d,
+                    )
+                    u_tot += u_14
+                    f_aa += f_14
+
+            # A3c: v3.0 Fast OBC2 GBSA Implicit Solvent (prevents vacuum collapse on AlphaFold/PDB proteins)
+            if self._obc2_solvent is not None and self._obc2_solvent.n_atoms == n_aa:
+                u_gb, f_gb, _ = self._obc2_solvent.evaluate(pos_aa)
+                u_tot += u_gb
+                f_aa += f_gb
+
+            if self._mlmm_active_site is not None:
+                u_ml, f_ml_full = self._mlmm_active_site.evaluate_on_system(self.positions_nm, None)
+                u_tot += float(u_ml)
+                self.forces += f_ml_full.astype(np.float32)
+
             self.forces[aa_idx] += f_aa.astype(np.float32)
 
         # --- Factor A4: Optional Per-Atom pLDDT Harmonic Scaffold Restraints ---
@@ -1574,17 +1677,16 @@ class TryteTileFullAtomSession:
             ds = s_cur - s_ref
             k_rm_base = float(self._tile_k_resid)
             if self._plddt_restraint_k is not None and self._plddt_restraint_k.size == n:
-                k_max = max(float(np.max(self._plddt_restraint_k)), 1.0)
-                tile_conf = np.ones(n_t, dtype=np.float64)
-                n_full_c = n // t_sz
-                if n_full_c > 0:
-                    tile_conf[:n_full_c] = np.mean(
-                        self._plddt_restraint_k[: n_full_c * t_sz].reshape((n_full_c, t_sz)),
-                        axis=1,
-                    ) / k_max
+                k_max_p = max(float(np.max(self._plddt_restraint_k)), 1.0)
+                tile_conf = np.zeros(n_t, dtype=np.float64)
+                nf_c = n // t_sz
+                if nf_c > 0:
+                    tile_conf[:nf_c] = np.mean(
+                        self._plddt_restraint_k[: nf_c * t_sz].reshape((nf_c, t_sz)), axis=1
+                    ) / k_max_p
                 if n % t_sz > 0:
-                    tile_conf[n_full_c] = float(np.mean(self._plddt_restraint_k[n_full_c * t_sz :])) / k_max
-                k_rm = k_rm_base * (0.04 + 0.96 * tile_conf)
+                    tile_conf[nf_c] = float(np.mean(self._plddt_restraint_k[nf_c * t_sz :])) / k_max_p
+                k_rm = k_rm_base * (0.02 + 0.98 * tile_conf)
             else:
                 k_rm = k_rm_base
             u_rm_tiles = 0.5 * k_rm * (ds * ds)
@@ -1612,7 +1714,20 @@ class TryteTileFullAtomSession:
             dc = c_all[ei] - c_all[ej]
             r_c = np.sqrt(np.maximum(np.sum(dc * dc, axis=1), 1e-12))
             dr_c = r_c - self._tile_edge_r0.astype(np.float64)
-            k_c = float(self._tile_k_net)
+            k_c_base = float(self._tile_k_net)
+            if self._plddt_restraint_k is not None and self._plddt_restraint_k.size == n:
+                k_max_c = max(float(np.max(self._plddt_restraint_k)), 1.0)
+                t_conf_c = np.zeros(n_t, dtype=np.float64)
+                nf_cc = n // t_sz
+                if nf_cc > 0:
+                    t_conf_c[:nf_cc] = np.mean(
+                        self._plddt_restraint_k[: nf_cc * t_sz].reshape((nf_cc, t_sz)), axis=1
+                    ) / k_max_c
+                if n % t_sz > 0:
+                    t_conf_c[nf_cc] = float(np.mean(self._plddt_restraint_k[nf_cc * t_sz :])) / k_max_c
+                k_c = k_c_base * (0.02 + 0.98 * np.minimum(t_conf_c[ei], t_conf_c[ej]))
+            else:
+                k_c = k_c_base
             u_c_edge = 0.5 * k_c * (dr_c * dr_c)
             u_tot += float(np.sum(u_c_edge))
 
@@ -1709,7 +1824,7 @@ class TryteTileFullAtomSession:
         """Compute exact kinetic energy in float64 from float32 momenta & uint8 mass LUT."""
         if self.n_atoms == 0:
             return 0.0
-        masses = ELEMENT_LUT_MASS[self.atomic_numbers]
+        masses = self._hmr_masses if (self._hmr_masses is not None and self._hmr_masses.size == self.n_atoms) else ELEMENT_LUT_MASS[self.atomic_numbers]
         p_f64 = self.momenta.astype(np.float64)
         p2 = np.sum(p_f64 * p_f64, axis=1)
         ke = 0.5 * float(np.sum(p2 / np.maximum(masses.astype(np.float64), 1e-12)))
@@ -1725,7 +1840,7 @@ class TryteTileFullAtomSession:
             half_dt = np.float32(0.5 * dt)
             use_thermo = True if apply_thermostat is None else bool(apply_thermostat)
 
-            masses = ELEMENT_LUT_MASS[self.atomic_numbers] if n > 0 else np.zeros(0, dtype=np.float32)
+            masses = self._hmr_masses if (self._hmr_masses is not None and self._hmr_masses.size == self.n_atoms) else ELEMENT_LUT_MASS[self.atomic_numbers] if n > 0 else np.zeros(0, dtype=np.float32)
             inv_m = (np.float32(1.0) / np.maximum(masses, np.float32(1e-6)))[:, None] if n > 0 else None
             sqrt_m = np.sqrt(np.maximum(masses, np.float32(1e-6)))[:, None] if n > 0 else None
 
@@ -1784,6 +1899,15 @@ class TryteTileFullAtomSession:
                 # 4. A(dt/2): second half-drift positions
                 if n > 0:
                     self.positions_nm += half_dt * (self.momenta * inv_m)
+                    if self._aa_bonded_topo is not None and self._aa_bonded_topo.water_triples.shape[0] > 0:
+                        aa_i = self._active_atom_indices
+                        pos_old_w = (self.positions_nm[aa_i] - half_dt * (self.momenta[aa_i] * inv_m[aa_i])).astype(np.float64)
+                        pos_new_w = self.positions_nm[aa_i].astype(np.float64)
+                        settled_w = settle_positions(pos_old_w, pos_new_w, self._aa_bonded_topo.water_triples)
+                        delta_w = (settled_w - pos_new_w).astype(np.float32)
+                        self.positions_nm[aa_i] = settled_w.astype(np.float32)
+                        if float(half_dt) > 1e-12:
+                            self.momenta[aa_i] += (delta_w / half_dt) * masses[aa_i, None]
 
                 # 5. F: evaluate exact composable forces across all N atoms
                 self._evaluate_state()
@@ -1998,6 +2122,55 @@ class TryteTileFullAtomSession:
                 "active": True,
                 "mean_k": float(np.mean(self._plddt_restraint_k)),
                 "restrained_atoms": int(np.sum(self._plddt_restraint_k > 1e-6)),
+            }
+
+    def enable_implicit_solvent(self, model: str = "obc2", salt_molar: float = 0.15) -> Dict[str, Any]:
+        """Enable or disable OBC2 GBSA implicit solvent on the active All-Atom focus zone."""
+        with self._lock:
+            mode_norm = str(model or "none").strip().lower()
+            self._implicit_solvent_mode = mode_norm
+            self._salt_molar = float(salt_molar)
+            aa_idx = self._active_atom_indices
+            if mode_norm == "obc2" and self._has_nonzero_charges and 0 < aa_idx.size <= 1500:
+                self._obc2_solvent = OBC2ImplicitSolvent(
+                    self.atomic_numbers[aa_idx],
+                    self.charges[aa_idx],
+                    salt_molar=self._salt_molar,
+                )
+            else:
+                self._obc2_solvent = None
+            self._evaluate_state()
+            self._q_thermo_cum = 0.0
+            self._initial_total_energy = float(self.potential_energy + self.kinetic_energy)
+            return {
+                "implicit_solvent": self._implicit_solvent_mode,
+                "active": self._obc2_solvent is not None,
+                "salt_molar": self._salt_molar,
+            }
+
+    def enable_hmr(self, enabled: bool = True, h_mass_amu: float = 3.0) -> Dict[str, Any]:
+        """Enable or disable mass-conserving Hydrogen Mass Repartitioning (enables 4 fs timesteps)."""
+        with self._lock:
+            if not enabled:
+                self._hmr_masses = None
+                self.dt = min(self.dt, 0.002)
+                return {"hmr_enabled": False, "dt_ps": float(self.dt)}
+            base_m = ELEMENT_LUT_MASS[self.atomic_numbers].astype(np.float64)
+            new_m = apply_hydrogen_mass_repartitioning(
+                base_m, self.atomic_numbers, self._explicit_bonds, h_mass_target_amu=float(h_mass_amu)
+            )
+            self._hmr_masses = new_m.astype(np.float32)
+            self.dt = max(self.dt, 0.004)
+            return {"hmr_enabled": True, "h_mass_amu": float(h_mass_amu), "dt_ps": float(self.dt)}
+
+    def attach_mlmm_active_site(self, mlmm_site: Any) -> Dict[str, Any]:
+        """Attach or clear a Hybrid ML/MM active-site evaluator (e.g. UF3SplinePotential or MACE)."""
+        with self._lock:
+            self._mlmm_active_site = mlmm_site
+            self._evaluate_state()
+            return {
+                "active": mlmm_site is not None,
+                "name": getattr(mlmm_site, "name", None) if mlmm_site is not None else None,
             }
 
     def set_delta_threshold(

@@ -56,7 +56,7 @@ from .sandbox import execute_user_code
 from .structure_loader import _infer_bonds_pbc, load_structure_from_bytes, load_structure_pair_from_bytes
 from .ws_manager import PALETTE_NAMES, ManagedSession, SessionManager
 
-STUDIO_VERSION = "3.0.0"
+STUDIO_VERSION = "3.1.0"
 _DIST_CANDIDATES = [
     Path(__file__).resolve().parents[2] / "molstar" / "apps" / "biology-mm-studio" / "dist",
     Path(__file__).resolve().parents[2] / "frontend" / "biology-mm-studio" / "dist",
@@ -1457,6 +1457,7 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
         storage_mode: str = "auto",
         apply_plddt_restraints: bool = True,
         k_high: float = 250.0,
+        implicit_solvent: str = "obc2",
     ) -> Dict[str, Any]:
         """Fetch an AlphaFold DB structure + PAE JSON by UniProt ID and start a confidence-guided simulation."""
         mode_sel = str(storage_mode or "auto").strip().lower()
@@ -1511,6 +1512,7 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
                 aa_radius_ang=guided.aa_radius_ang,
                 cg_radius_ang=guided.cg_radius_ang,
                 structure_metadata=meta,
+                implicit_solvent=implicit_solvent,
             )
         else:
             sim = SimulationSession(
@@ -1563,6 +1565,22 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
             "has_alphafold": bool(af_info),
             "alphafold": af_info,
         }
+
+    @application.post("/api/sessions/{sid}/solvent")
+    async def configure_session_solvent(sid: str, model: str = "obc2", salt_molar: float = 0.15) -> Dict[str, Any]:
+        """Toggle OBC2 GBSA implicit solvent on an active simulation session."""
+        record = _require_session(manager, sid)
+        if hasattr(record.session, "enable_implicit_solvent"):
+            return record.session.enable_implicit_solvent(model=model, salt_molar=salt_molar)
+        return {"implicit_solvent": "none", "active": False, "salt_molar": float(salt_molar)}
+
+    @application.post("/api/sessions/{sid}/hmr")
+    async def configure_session_hmr(sid: str, enabled: bool = True, h_mass_amu: float = 3.0) -> Dict[str, Any]:
+        """Enable or disable mass-conserving HMR (4 fs timestep) on an active session."""
+        record = _require_session(manager, sid)
+        if hasattr(record.session, "enable_hmr"):
+            return record.session.enable_hmr(enabled=enabled, h_mass_amu=h_mass_amu)
+        return {"hmr_enabled": False, "dt_ps": float(getattr(record.session, "dt", 0.002))}
 
     index_html = resolved_dist / "index.html"
     if index_html.is_file():

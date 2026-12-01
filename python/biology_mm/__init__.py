@@ -15,6 +15,17 @@ from .alphafold_pipeline import (
     parse_alphafold_plddt_any,
     parse_pae_json,
 )
+from .biomolecular_ff import (
+    ActiveZoneBondedTopology,
+    OBC2ImplicitSolvent,
+    apply_hydrogen_mass_repartitioning,
+    build_bonded_topology_from_bonds,
+    eval_14_scaled_nonbonded,
+    eval_harmonic_angles,
+    eval_harmonic_bonds,
+    eval_periodic_torsions,
+    settle_positions,
+)
 from .builders import AtomicSystem, NanostructureBuilder, SystemBuilder
 from .enhanced_sampling import (
     AngleCV,
@@ -72,6 +83,7 @@ from .openff_amber_bridge import (
 )
 from .parameters import CustomPotential, ParameterEncoder, ParameterSpec
 from .simulation import Simulation, SimulationConfig, SimulationResult
+from .uf3_mlmm import HybridMLMMActiveSite, UF3Result, UF3SplinePotential
 from .trajectory_io import (
     DCDWriter,
     TrajectoryData,
@@ -85,10 +97,19 @@ from .trajectory_io import (
     write_xtc,
 )
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 
 __all__ = [
     "ATLASFlexibilityReport",
+    "ActiveZoneBondedTopology",
+    "OBC2ImplicitSolvent",
+    "apply_hydrogen_mass_repartitioning",
+    "build_bonded_topology_from_bonds",
+    "eval_14_scaled_nonbonded",
+    "eval_harmonic_angles",
+    "eval_harmonic_bonds",
+    "eval_periodic_torsions",
+    "settle_positions",
     "AlphaFoldConfidence",
     "AlphaFoldEntry",
     "AlphaFoldStructureConfidence",
@@ -133,6 +154,9 @@ __all__ = [
     "SteeredMDBias",
     "SystemBuilder",
     "TrajectoryData",
+    "HybridMLMMActiveSite",
+    "UF3Result",
+    "UF3SplinePotential",
     "UmbrellaBias",
     "WellTemperedMetadynamics",
     "XTCWriter",

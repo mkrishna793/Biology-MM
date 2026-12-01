@@ -1239,6 +1239,101 @@ export class BiologyMmStudioStore {
     }
   }
 
+  async configureSolvent(model: 'obc2' | 'none' = 'obc2', saltMolar = 0.15): Promise<boolean> {
+    const sid = this.state.sessionId;
+    if (!sid) return false;
+    try {
+      await fetchJson(
+        `/api/sessions/${encodeURIComponent(sid)}/solvent?model=${encodeURIComponent(model)}&salt_molar=${saltMolar}`,
+        { method: 'POST' },
+      );
+      return true;
+    } catch (err) {
+      this.setState({ error: err instanceof Error ? err.message : 'Failed to update implicit solvent' });
+      return false;
+    }
+  }
+
+  async configureHmr(enabled = true, hMassAmu = 3.0): Promise<boolean> {
+    const sid = this.state.sessionId;
+    if (!sid) return false;
+    try {
+      await fetchJson(
+        `/api/sessions/${encodeURIComponent(sid)}/hmr?enabled=${String(enabled)}&h_mass_amu=${hMassAmu}`,
+        { method: 'POST' },
+      );
+      return true;
+    } catch (err) {
+      this.setState({ error: err instanceof Error ? err.message : 'Failed to update HMR setting' });
+      return false;
+    }
+  }
+
+  async runQuickCommand(rawCommand: string): Promise<string> {
+    const tokens = rawCommand.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return '';
+    const cmdName = tokens[0].toLowerCase();
+    const arg1 = tokens[1] ?? '';
+    if (cmdName === 'zoom' || cmdName === 'reset') {
+      this.resetCamera();
+      return 'Camera reset';
+    }
+    if (cmdName === 'play') {
+      this.setPlaying(true);
+      return 'Playing';
+    }
+    if (cmdName === 'pause' || cmdName === 'stop') {
+      this.setPlaying(false);
+      return 'Paused';
+    }
+    if (cmdName === 'step') {
+      const n = Math.max(1, Math.min(500, Number(arg1) || 10));
+      await this.step(n);
+      return `Stepped ${n}`;
+    }
+    if (cmdName === 'temp' || cmdName === 'temperature') {
+      const t = Math.max(1, Number(arg1) || 300);
+      await this.steer({ temperature: t });
+      return `Temp -> ${t} K`;
+    }
+    if (cmdName === 'relax' || cmdName === 'minimize') {
+      await this.relaxClashes();
+      return 'Relaxed clashes';
+    }
+    if (cmdName === 'af' || cmdName === 'alphafold') {
+      if (!arg1) return 'Usage: af <UniProtID> (e.g. af P69905)';
+      const ok = await this.fetchAlphaFoldStructure(arg1);
+      return ok ? `Loaded AlphaFold ${arg1.toUpperCase()}` : 'AlphaFold fetch failed';
+    }
+    if (cmdName === 'gbsa' || cmdName === 'solvent') {
+      const mode = arg1.toLowerCase() === 'off' || arg1.toLowerCase() === 'none' ? 'none' : 'obc2';
+      const ok = await this.configureSolvent(mode);
+      return ok ? `OBC2 GBSA: ${mode}` : 'Solvent toggle failed';
+    }
+    if (cmdName === 'hmr') {
+      const on = arg1.toLowerCase() !== 'off' && arg1.toLowerCase() !== 'false';
+      const ok = await this.configureHmr(on);
+      return ok ? `HMR (4 fs): ${on ? 'ON' : 'OFF'}` : 'HMR toggle failed';
+    }
+    if (cmdName === 'scale') {
+      const nx = Math.max(1, Math.min(16, Number(arg1) || 2));
+      const ny = Math.max(1, Math.min(16, Number(tokens[2]) || nx));
+      const nz = Math.max(1, Math.min(16, Number(tokens[3]) || nx));
+      const ok = await this.scaleSystem(nx, ny, nz);
+      return ok ? `Scaled ${nx}×${ny}×${nz}` : 'Scale failed';
+    }
+    if (cmdName === 'export') {
+      const fmt = arg1.toLowerCase().replace(/^\./, '');
+      if (fmt === 'dcd' || fmt === 'xtc' || fmt === 'pdb') {
+        await this.exportTrajectory(fmt);
+        return `Exported .${fmt}`;
+      }
+      await this.exportMvsx();
+      return 'Exported .mvsx';
+    }
+    return `Unknown command '${cmdName}'. Try: af P69905 | temp 350 | gbsa on | hmr on | scale 2 2 2 | step 50 | export xtc | zoom`;
+  }
+
   async exportMvsx(): Promise<void> {
     const sid = this.state.sessionId;
     if (!sid) return;
