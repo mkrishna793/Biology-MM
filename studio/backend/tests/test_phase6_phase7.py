@@ -150,6 +150,24 @@ class TestPhase6AndPhase7(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_trium_command("invalid_verb 123")
 
+        from fastapi.testclient import TestClient
+        from trium_studio.app import create_app
+
+        client = TestClient(create_app())
+        sess = client.post("/api/sessions", json={"preset_id": "biomolecular-complex"}).json()
+        sid = sess["session_id"]
+        c1 = client.post("/api/command", json={"session_id": sid, "command": "run 3"})
+        self.assertEqual(c1.status_code, 200, c1.text)
+        c2 = client.get(f"/api/sessions/{sid}/script.trium")
+        self.assertEqual(c2.status_code, 200, c2.text)
+        self.assertIn("run 3", c2.text)
+        alc = client.post(
+            f"/api/sessions/{sid}/alchemical-eval",
+            json={"atom_indices": [0, 1, 2], "lambda": 0.5, "schedule": "staged_decouple"},
+        )
+        self.assertEqual(alc.status_code, 200, alc.text)
+        self.assertEqual(alc.json()["n_alchemical_atoms"], 3)
+
     def test_7_isolated_rust_quantum_plugin_c_abi(self) -> None:
         from biology_mm.quantum_plugin import default_quantum_library_path
 

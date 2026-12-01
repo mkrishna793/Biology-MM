@@ -1002,13 +1002,13 @@ struct MetalContext {
 
     static id<MTLBuffer> ensure_shared_buf(id<MTLDevice> dev, id<MTLBuffer>& buf, size_t& cap, size_t needed_bytes) {
         const size_t aligned = std::max<size_t>(64, needed_bytes);
-        if (buf == nil || cap < aligned) {
+        if (buf == nil || static_cast<size_t>([buf length]) < aligned) {
             if (buf != nil) {
                 [buf release];
                 buf = nil;
             }
             buf = [dev newBufferWithLength:aligned options:MTLResourceStorageModeShared];
-            cap = (buf != nil) ? aligned : 0;
+            cap = (buf != nil) ? static_cast<size_t>([buf length]) : 0;
         }
         return buf;
     }
