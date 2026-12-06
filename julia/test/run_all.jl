@@ -58,6 +58,7 @@ const SUITES = [
     "test_electrostatics",
     "test_electrostatics_dynamics",
     "test_pme",
+    "test_pme_bounded_stencils",
     "test_pme_dynamics",
     "test_constraints",
     "test_settle",

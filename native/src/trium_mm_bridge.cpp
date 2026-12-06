@@ -1568,6 +1568,25 @@ struct VerletScaledPair {
     double w_coul;
 };
 
+struct VerletBox {
+    const double* H;
+    const double* Hinv;
+    bool triclinic;
+    std::array<double, 3> lengths{};
+    std::array<double, 3> inverse_lengths{};
+
+    VerletBox(const double* box_H, const double* box_Hinv, bool is_triclinic)
+        : H(box_H), Hinv(box_H && is_triclinic ? box_Hinv : nullptr),
+          triclinic(box_H && is_triclinic) {
+        if (H && !triclinic) {
+            lengths = {H[0], H[4], H[8]};
+            for (size_t axis = 0; axis < 3; ++axis) {
+                inverse_lengths[axis] = lengths[axis] != 0.0 ? 1.0 / lengths[axis] : 0.0;
+            }
+        }
+    }
+};
+
 struct XbtVerletPlan {
     static constexpr uint8_t FLAG_HAS_LJ = 1u;
     static constexpr uint8_t FLAG_HAS_COUL = 2u;
@@ -1587,6 +1606,7 @@ struct XbtVerletPlan {
     double two_alpha_sqrt_pi = 0.0;
     double Arc = 0.0;
     double Brc = 0.0;
+    double r_list = 0.0;
 
     DsfAnalyticTable dsf_table;
 
@@ -1606,6 +1626,20 @@ struct XbtVerletPlan {
 
     // Compact scaled (1-4) pairs
     std::vector<VerletScaledPair> scaled_pairs;
+
+    // Own the candidate tile ranges and topology so rebuilds do not depend on caller memory.
+    std::vector<int32_t> tile_i, tile_j, tile_starts, tile_ends;
+    std::vector<uint64_t> excl_keys, scaled_keys;
+    std::vector<double> scaled_weights;
+    double lj14_scale = 0.0;
+    double coul14_scale = 0.0;
+
+    std::vector<double> build_morton_q;
+    std::array<double, 9> build_H{}, build_Hinv{};
+    bool build_has_box = false;
+    bool build_has_inverse = false;
+    bool build_triclinic = false;
+    double max_movement2 = 0.0;
 
     // Pre-allocated Morton-ordered coordinate workspace for zero-alloc eval
     std::vector<double> morton_q;
@@ -2334,6 +2368,8 @@ inline void eval_verlet_scaled_range(
     }
 }
 
+void rebuild_verlet_plan(XbtVerletPlan& plan, const VerletBox& box);
+
 } // anonymous namespace
 
 XBT_EXPORT void* xbt_verlet_plan_create(
@@ -2364,7 +2400,8 @@ XBT_EXPORT void* xbt_verlet_plan_create(
     double coulomb_prefactor,
     int use_lfs
 ) {
-    if (!q || n_atoms == 0 || rcut <= 0.0) {
+    if (!q || n_atoms == 0 || n_atoms >= static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+        !std::isfinite(rcut) || rcut <= 0.0 || !std::isfinite(skin)) {
         return nullptr;
     }
 
@@ -2374,6 +2411,7 @@ XBT_EXPORT void* xbt_verlet_plan_create(
     plan->do_coul = (charge != nullptr && coulomb_prefactor != 0.0 && alpha_dsf > 0.0);
     plan->use_lfs = (use_lfs != 0);
     plan->rcut = rcut;
+    plan->r_list = rcut + std::max(skin, 0.0);
     plan->rc2 = rcut * rcut;
     plan->inv_rc = 1.0 / rcut;
     plan->inv_rc2 = 1.0 / plan->rc2;
@@ -2405,11 +2443,11 @@ XBT_EXPORT void* xbt_verlet_plan_create(
     bool is_perm = (order != nullptr);
     for (size_t r = 0; r < n_atoms; ++r) {
         const int32_t atom1 = order ? order[r] : static_cast<int32_t>(r + 1);
-        const int32_t atom0 = atom1 - 1;
-        if (atom0 < 0 || static_cast<size_t>(atom0) >= n_atoms) {
+        if (atom1 < 1 || static_cast<size_t>(atom1) > n_atoms) {
             is_perm = false;
             continue;
         }
+        const int32_t atom0 = atom1 - 1;
         if (seen_atom[static_cast<size_t>(atom0)]) {
             is_perm = false;
         } else {
@@ -2451,29 +2489,52 @@ XBT_EXPORT void* xbt_verlet_plan_create(
         return plan.release();
     }
 
-    const double eff_skin = std::max(skin, 0.02);
-    const double r_list = rcut + eff_skin;
-    const double r_list2 = r_list * r_list;
-
-    const bool has_box = (box_H != nullptr);
-    const bool tri = (is_triclinic != 0);
-    double L0 = 0.0, L1 = 0.0, L2 = 0.0;
-    double inv_L0 = 0.0, inv_L1 = 0.0, inv_L2 = 0.0;
-    if (has_box && !tri) {
-        L0 = box_H[0];
-        L1 = box_H[4];
-        L2 = box_H[8];
-        inv_L0 = (L0 != 0.0) ? (1.0 / L0) : 0.0;
-        inv_L1 = (L1 != 0.0) ? (1.0 / L1) : 0.0;
-        inv_L2 = (L2 != 0.0) ? (1.0 / L2) : 0.0;
+    const int32_t n_tiles = std::max(*std::max_element(tile_i, tile_i + n_tile_pairs),
+                                     *std::max_element(tile_j, tile_j + n_tile_pairs));
+    if (n_tiles < 1 || static_cast<size_t>(n_tiles) > n_atoms ||
+        *std::min_element(tile_i, tile_i + n_tile_pairs) < 1 ||
+        *std::min_element(tile_j, tile_j + n_tile_pairs) < 1) {
+        return nullptr;
+    }
+    for (int32_t t = 0; t < n_tiles; ++t) {
+        if (tile_starts[t] < 1 || tile_ends[t] < tile_starts[t] ||
+            static_cast<size_t>(tile_ends[t]) > n_atoms) {
+            return nullptr;
+        }
     }
 
-    const bool has_excl = (n_excl > 0 && excl_keys != nullptr);
-    const bool has_scaled = (n_scaled > 0 && scaled_keys != nullptr);
-    const bool check_topo = (has_excl || has_scaled);
+    plan->tile_i.assign(tile_i, tile_i + n_tile_pairs);
+    plan->tile_j.assign(tile_j, tile_j + n_tile_pairs);
+    plan->tile_starts.assign(tile_starts, tile_starts + n_tiles);
+    plan->tile_ends.assign(tile_ends, tile_ends + n_tiles);
+    if (n_excl > 0 && excl_keys) {
+        plan->excl_keys.assign(excl_keys, excl_keys + n_excl);
+    }
+    if (n_scaled > 0 && scaled_keys) {
+        plan->scaled_keys.assign(scaled_keys, scaled_keys + n_scaled);
+        if (scaled_weights) {
+            plan->scaled_weights.assign(scaled_weights, scaled_weights + n_scaled);
+        }
+    }
+    plan->lj14_scale = lj14_scale;
+    plan->coul14_scale = coul14_scale;
+
+    rebuild_verlet_plan(*plan, VerletBox(box_H, box_Hinv, is_triclinic != 0));
+    return plan.release();
+}
+
+namespace {
+
+// The caller supplies candidate tile pairs. Julia refreshes its spatial tile cache
+// separately, while Python supplies every tile pair.
+void rebuild_verlet_plan(XbtVerletPlan& plan, const VerletBox& box) {
+    const size_t n_atoms = plan.n_atoms;
+    const size_t n_tile_pairs = plan.tile_i.size();
+    const bool has_excl = !plan.excl_keys.empty();
+    const bool has_scaled = !plan.scaled_keys.empty();
 
     XbtPersistentPool& pool = XbtPersistentPool::instance();
-    int T = (n_tile_pairs >= 128) ? std::min(pool.max_threads(), static_cast<int>(n_tile_pairs)) : 1;
+    const int T = n_tile_pairs >= 128 ? pool.max_threads() : 1;
 
     struct EdgePair {
         int32_t r;
@@ -2488,7 +2549,6 @@ XBT_EXPORT void* xbt_verlet_plan_create(
         size_t n_tile_pairs;
         const int32_t* tile_i;
         const int32_t* tile_j;
-        const int32_t* order;
         const int32_t* tile_starts;
         const int32_t* tile_ends;
         bool has_box;
@@ -2511,10 +2571,15 @@ XBT_EXPORT void* xbt_verlet_plan_create(
         std::vector<std::vector<EdgePair>>* local_edges;
         std::vector<std::vector<VerletScaledPair>>* local_scaled;
     } ctx{
-        plan.get(), n_atoms, n_tile_pairs, tile_i, tile_j, order, tile_starts, tile_ends,
-        has_box, tri, L0, L1, L2, inv_L0, inv_L1, inv_L2, box_H, box_Hinv, r_list2,
-        check_topo, has_excl, n_excl, excl_keys, has_scaled, n_scaled, scaled_keys,
-        scaled_weights, lj14_scale, coul14_scale, &local_edges, &local_scaled
+        &plan, n_atoms, n_tile_pairs, plan.tile_i.data(), plan.tile_j.data(),
+        plan.tile_starts.data(), plan.tile_ends.data(), box.H != nullptr, box.triclinic,
+        box.lengths[0], box.lengths[1], box.lengths[2], box.inverse_lengths[0],
+        box.inverse_lengths[1], box.inverse_lengths[2], box.H, box.Hinv,
+        plan.r_list * plan.r_list, has_excl || has_scaled,
+        has_excl, plan.excl_keys.size(), plan.excl_keys.data(),
+        has_scaled, plan.scaled_keys.size(), plan.scaled_keys.data(),
+        plan.scaled_weights.empty() ? nullptr : plan.scaled_weights.data(),
+        plan.lj14_scale, plan.coul14_scale, &local_edges, &local_scaled
     };
 
     pool.run(T, [&ctx](int t, int n_t) {
@@ -2525,7 +2590,7 @@ XBT_EXPORT void* xbt_verlet_plan_create(
         const double* mq = ctx.plan->morton_q.data();
 
         auto test_pair = [&](int32_t a_pos0, int32_t b_pos0, int32_t i1, double qxi, double qyi, double qzi) {
-            const int32_t j1 = ctx.order[b_pos0];
+            const int32_t j1 = ctx.plan->morton_to_atom[b_pos0] + 1;
             if (j1 < 1 || static_cast<size_t>(j1) > ctx.n_atoms || b_pos0 == a_pos0) return;
 
             const size_t ub = static_cast<size_t>(b_pos0);
@@ -2542,7 +2607,7 @@ XBT_EXPORT void* xbt_verlet_plan_create(
                 dx, dy, dz, wx, wy, wz
             );
             const double r2 = dx * dx + dy * dy + dz * dz;
-            if (r2 >= ctx.r_list2) return;
+            if (!(r2 < ctx.r_list2)) return;
 
             const int32_t lo_pos = (a_pos0 < b_pos0) ? a_pos0 : b_pos0;
             const int32_t hi_pos = (a_pos0 < b_pos0) ? b_pos0 : a_pos0;
@@ -2581,7 +2646,7 @@ XBT_EXPORT void* xbt_verlet_plan_create(
             if (ti1 == tj1) {
                 for (int32_t a = si1; a < ei1; ++a) {
                     const int32_t a_pos0 = a - 1;
-                    const int32_t i1 = ctx.order[a_pos0];
+                    const int32_t i1 = ctx.plan->morton_to_atom[a_pos0] + 1;
                     if (i1 < 1 || static_cast<size_t>(i1) > ctx.n_atoms) continue;
                     const size_t ua = static_cast<size_t>(a_pos0);
                     const double qxi = mq[3 * ua + 0];
@@ -2596,7 +2661,7 @@ XBT_EXPORT void* xbt_verlet_plan_create(
                 const int32_t ej1 = ctx.tile_ends[tj1 - 1];
                 for (int32_t a = si1; a <= ei1; ++a) {
                     const int32_t a_pos0 = a - 1;
-                    const int32_t i1 = ctx.order[a_pos0];
+                    const int32_t i1 = ctx.plan->morton_to_atom[a_pos0] + 1;
                     if (i1 < 1 || static_cast<size_t>(i1) > ctx.n_atoms) continue;
                     const size_t ua = static_cast<size_t>(a_pos0);
                     const double qxi = mq[3 * ua + 0];
@@ -2611,26 +2676,27 @@ XBT_EXPORT void* xbt_verlet_plan_create(
     });
 
     // Assemble CSR rows in Morton order
+    std::fill(plan.csr_row_ptr.begin(), plan.csr_row_ptr.end(), 0);
     size_t total_edges = 0;
     size_t total_scaled = 0;
     for (int t = 0; t < T; ++t) {
         total_edges += local_edges[static_cast<size_t>(t)].size();
         total_scaled += local_scaled[static_cast<size_t>(t)].size();
         for (const EdgePair& ep : local_edges[static_cast<size_t>(t)]) {
-            plan->csr_row_ptr[static_cast<size_t>(ep.r) + 1]++;
+            plan.csr_row_ptr[static_cast<size_t>(ep.r) + 1]++;
         }
     }
 
     for (size_t r = 0; r < n_atoms; ++r) {
-        plan->csr_row_ptr[r + 1] += plan->csr_row_ptr[r];
+        plan.csr_row_ptr[r + 1] += plan.csr_row_ptr[r];
     }
 
-    plan->csr_col_idx.resize(total_edges);
-    std::vector<size_t> write_pos(plan->csr_row_ptr.begin(), plan->csr_row_ptr.begin() + n_atoms);
+    plan.csr_col_idx.resize(total_edges);
+    std::vector<size_t> write_pos(plan.csr_row_ptr.begin(), plan.csr_row_ptr.begin() + n_atoms);
     for (int t = 0; t < T; ++t) {
         for (const EdgePair& ep : local_edges[static_cast<size_t>(t)]) {
             const size_t pos = write_pos[static_cast<size_t>(ep.r)]++;
-            plan->csr_col_idx[pos] = ep.c;
+            plan.csr_col_idx[pos] = ep.c;
         }
     }
 
@@ -2638,7 +2704,7 @@ XBT_EXPORT void* xbt_verlet_plan_create(
     if (total_edges > 0) {
         struct SortCtx {
             XbtVerletPlan* plan;
-        } sctx{plan.get()};
+        } sctx{&plan};
         const int T_sort = (n_atoms >= 512) ? std::min(pool.max_threads(), static_cast<int>(n_atoms)) : 1;
         pool.run(T_sort, [&sctx](int t, int n_t) {
             const size_t r_start = (sctx.plan->n_atoms * static_cast<size_t>(t)) / static_cast<size_t>(n_t);
@@ -2655,14 +2721,70 @@ XBT_EXPORT void* xbt_verlet_plan_create(
         });
     }
 
-    plan->scaled_pairs.reserve(total_scaled);
+    plan.scaled_pairs.clear();
+    plan.scaled_pairs.reserve(total_scaled);
     for (int t = 0; t < T; ++t) {
         const auto& ls = local_scaled[static_cast<size_t>(t)];
-        plan->scaled_pairs.insert(plan->scaled_pairs.end(), ls.begin(), ls.end());
+        plan.scaled_pairs.insert(plan.scaled_pairs.end(), ls.begin(), ls.end());
     }
 
-    return plan.release();
+    plan.build_morton_q = plan.morton_q;
+    plan.build_has_box = box.H != nullptr;
+    plan.build_has_inverse = box.Hinv != nullptr;
+    plan.build_triclinic = box.triclinic;
+    if (box.H) {
+        std::copy_n(box.H, 9, plan.build_H.begin());
+    }
+    if (box.Hinv) {
+        std::copy_n(box.Hinv, 9, plan.build_Hinv.begin());
+    }
+
+    double max_movement = (plan.r_list - plan.rcut) * 0.5;
+    if (box.Hinv) {
+        // The triclinic MIC searches 27 images around the rounded fractional
+        // displacement. Reuse only if every image within r_list is in that
+        // search. Thin or ill-conditioned cells can still rebuild as needed.
+        for (size_t axis = 0; axis < 3; ++axis) {
+            const double row_norm = std::hypot(box.Hinv[axis], box.Hinv[axis + 3], box.Hinv[axis + 6]);
+            if (!(row_norm * plan.r_list < 1.0)) {
+                max_movement = 0.0;
+                break;
+            }
+        }
+    }
+    plan.max_movement2 = max_movement * max_movement;
 }
+
+bool verlet_plan_stale(const XbtVerletPlan& plan, const VerletBox& box) noexcept {
+    if (plan.build_has_box != (box.H != nullptr) ||
+        plan.build_has_inverse != (box.Hinv != nullptr) ||
+        plan.build_triclinic != box.triclinic ||
+        (box.H && !std::equal(plan.build_H.begin(), plan.build_H.end(), box.H)) ||
+        (box.Hinv && !std::equal(plan.build_Hinv.begin(), plan.build_Hinv.end(), box.Hinv))) {
+        return true;
+    }
+
+    // A missing pair must move by at least the skin before it can enter the
+    // cutoff. Compare each atom to its last build position, modulo the cell.
+    for (size_t j = 0; j < plan.morton_q.size(); j += 3) {
+        const double dx0 = plan.morton_q[j] - plan.build_morton_q[j];
+        const double dy0 = plan.morton_q[j + 1] - plan.build_morton_q[j + 1];
+        const double dz0 = plan.morton_q[j + 2] - plan.build_morton_q[j + 2];
+        const double raw2 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+        if (raw2 <= plan.max_movement2) continue;
+        if (!box.H) return true;
+
+        double dx, dy, dz, wx, wy, wz;
+        apply_mic(box.H != nullptr, box.triclinic,
+                  box.lengths[0], box.lengths[1], box.lengths[2],
+                  box.inverse_lengths[0], box.inverse_lengths[1], box.inverse_lengths[2],
+                  box.H, box.Hinv, dx0, dy0, dz0, false, dx, dy, dz, wx, wy, wz);
+        if (!(dx * dx + dy * dy + dz * dz <= plan.max_movement2)) return true;
+    }
+    return false;
+}
+
+} // anonymous namespace
 
 XBT_EXPORT double xbt_verlet_plan_eval_mt(
     void* plan_ptr,
@@ -2681,25 +2803,14 @@ XBT_EXPORT double xbt_verlet_plan_eval_mt(
     const size_t n_atoms = plan.n_atoms;
     zero_output_buffers(n_atoms, out_forces, out_forces_fixed, out_virial9);
 
-    if (!q || n_atoms == 0) return 0.0;
-    const size_t n_csr = plan.csr_col_idx.size();
-    const size_t n_scaled = plan.scaled_pairs.size();
-    if (n_csr == 0 && n_scaled == 0) return 0.0;
-
+    if (!q || plan.tile_i.empty()) return 0.0;
     std::lock_guard<std::mutex> plan_lock(plan.eval_mtx);
 
-    const bool has_box = (box_H != nullptr);
-    const bool tri = (is_triclinic != 0);
-    double L0 = 0.0, L1 = 0.0, L2 = 0.0;
-    double inv_L0 = 0.0, inv_L1 = 0.0, inv_L2 = 0.0;
-    if (has_box && !tri) {
-        L0 = box_H[0];
-        L1 = box_H[4];
-        L2 = box_H[8];
-        inv_L0 = (L0 != 0.0) ? (1.0 / L0) : 0.0;
-        inv_L1 = (L1 != 0.0) ? (1.0 / L1) : 0.0;
-        inv_L2 = (L2 != 0.0) ? (1.0 / L2) : 0.0;
-    }
+    const VerletBox box(box_H, box_Hinv, is_triclinic != 0);
+    const bool has_box = box.H != nullptr;
+    const bool tri = box.triclinic;
+    const auto& [L0, L1, L2] = box.lengths;
+    const auto& [inv_L0, inv_L1, inv_L2] = box.inverse_lengths;
 
     // Permute coordinates into Morton order once (O(N), zero heap allocation)
     double* mq = plan.morton_q.data();
@@ -2713,6 +2824,13 @@ XBT_EXPORT double xbt_verlet_plan_eval_mt(
             mq[3 * r + 2] = q[3 * ua + 2];
         }
     }
+
+    if (verlet_plan_stale(plan, box)) {
+        rebuild_verlet_plan(plan, box);
+    }
+    const size_t n_csr = plan.csr_col_idx.size();
+    const size_t n_scaled = plan.scaled_pairs.size();
+    if (n_csr == 0 && n_scaled == 0) return 0.0;
 
     XbtPersistentPool& pool = XbtPersistentPool::instance();
     const size_t total_pairs = n_csr + n_scaled;
@@ -2886,6 +3004,7 @@ XBT_EXPORT void xbt_verlet_plan_destroy(void* plan_ptr) {
 
 XBT_EXPORT size_t xbt_verlet_plan_num_pairs(void* plan_ptr) {
     if (!plan_ptr) return 0;
-    const XbtVerletPlan* plan = static_cast<const XbtVerletPlan*>(plan_ptr);
-    return plan->csr_col_idx.size() + plan->scaled_pairs.size();
+    XbtVerletPlan& plan = *static_cast<XbtVerletPlan*>(plan_ptr);
+    std::lock_guard<std::mutex> plan_lock(plan.eval_mtx);
+    return plan.csr_col_idx.size() + plan.scaled_pairs.size();
 }

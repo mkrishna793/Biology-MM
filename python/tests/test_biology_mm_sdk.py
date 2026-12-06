@@ -208,6 +208,83 @@ def test_native_cpu_bridge_math_and_csa():
     assert (res1.c_p & res1.c_n) == 0
 
 
+@pytest.mark.parametrize(
+    "initial_box, updated_box, initial_x, updated_x, skin",
+    [
+        (None, None, 3.0, 1.1, 0.2),
+        (None, None, 2.01, 1.98, 0.0),
+        ([8.0, 8.0, 8.0], None, 3.9, 9.1, 0.2),
+        ([8.0, 8.0, 8.0], [5.0, 8.0, 8.0], 3.9, 3.9, 0.2),
+        (None, [5.0, 8.0, 8.0], 3.9, 3.9, 0.2),
+        (
+            [[8.0, 0.0, 0.0], [0.2, 8.0, 0.0], [0.0, 0.3, 8.0]],
+            [[5.0, 0.0, 0.0], [0.4, 8.0, 0.0], [0.3, 0.3, 8.0]],
+            3.9,
+            3.9,
+            0.2,
+        ),
+    ],
+    ids=["motion", "zero-skin", "wrapped-motion", "cell-length", "add-pbc", "triclinic-cell"],
+)
+def test_cpu_verlet_plan_refreshes_positions_and_cell(initial_box, updated_box, initial_x, updated_x, skin):
+    params = np.ones(2)
+    charges = np.array([0.3, -0.2])
+    initial = np.array([[0.0, 0.0, 0.0], [initial_x, 0.2, 0.1]])
+    updated = np.array([[0.0, 0.0, 0.0], [updated_x, 0.2, 0.1]])
+    opts = dict(rcut=2.0, alpha_dsf=0.25, include_self=False)
+    with GPUVerletPlan(
+        initial, params, params, charges, box=initial_box, skin=skin, backend="cpu", **opts
+    ) as plan:
+        assert not plan.using_gpu
+        assert plan.num_pairs == 0
+        actual = plan.eval(updated, updated_box)
+        assert plan.num_pairs == 1
+        assert plan.eval()[0] == 0.0
+        assert plan.num_pairs == 0
+
+    ref_box = initial_box if updated_box is None else updated_box
+    reference = _reference_lj_dsf_np(updated, params, params, charges, ref_box, **opts)
+    for value, expected in zip(actual, reference):
+        np.testing.assert_allclose(value, expected, rtol=3e-7, atol=3e-7)
+
+
+@pytest.mark.parametrize(
+    "box, image",
+    [
+        ([8.0, 8.0, 8.0], [8.0, 0.0, 0.0]),
+        ([[8.0, 0.4, 0.3], [0.5, 8.0, 0.1], [0.2, 0.3, 8.0]], [8.0, 0.5, 0.2]),
+    ],
+    ids=["orthorhombic", "triclinic"],
+)
+def test_cpu_verlet_plan_reuses_safe_list_and_rebuilds_with_topology(box, image):
+    params = np.ones(3)
+    charges = np.array([0.3, -0.2, 0.1])
+    initial = np.array([[0.0, 0.0, 0.0], [2.25, 0.0, 0.0], [4.0, 0.2, 0.0]])
+    updated = initial.copy()
+    opts = dict(rcut=2.0, alpha_dsf=0.25, include_self=False, exclusions=[(1, 2)], scaled_14=[(0, 1, 0.3)])
+    with GPUVerletPlan(
+        initial, params, params, charges, box=box, skin=0.2, backend="cpu", **opts
+    ) as plan:
+        assert plan.num_pairs == 0
+        updated[1] = np.array([2.16, 0.0, 0.0]) + image
+        assert plan.eval(updated)[0] == 0.0
+        assert plan.num_pairs == 0
+
+        updated[1] = np.array([1.95, 0.0, 0.0]) + image
+        actual = plan.eval(updated)
+        assert plan.num_pairs == 1
+        assert plan.eval()[0] == 0.0
+        assert plan.num_pairs == 0
+        with pytest.raises(ValueError, match="positions must have shape"):
+            plan.eval(updated[:2])
+        with pytest.raises(RuntimeError, match="requires an active GPU plan"):
+            plan.run_batched_steps(updated, np.zeros_like(updated), params, 0.001, 1)
+
+    reference = _reference_lj_dsf_np(updated, params, params, charges, box, **opts)
+    for value, expected in zip(actual, reference):
+        np.testing.assert_allclose(value, expected, rtol=3e-7, atol=3e-7)
+
+
 def test_apple_metal_probe_and_verlet_lj_dsf_ortho_and_triclinic():
     prof = probe_hardware()
     has_gpu = get_bridge().has_gpu_bridge and prof.has_gpu

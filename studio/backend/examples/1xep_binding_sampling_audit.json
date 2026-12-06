@@ -1,0 +1,116 @@
+{
+  "criteria": {
+    "bound_contact_max_nm": 0.45,
+    "bound_anchor_distance_change_max_nm": 0.25,
+    "bulk_contact_min_nm": 1.0,
+    "minimum_transitions_each_direction_per_path": 5,
+    "minimum_independent_paths": 2
+  },
+  "traces": {
+    "coarse": {
+      "bound": 21,
+      "bulk": 0,
+      "other": 0,
+      "bound_to_bulk": 0,
+      "bulk_to_bound": 0
+    },
+    "fine": {
+      "bound": 21,
+      "bulk": 0,
+      "other": 0,
+      "bound_to_bulk": 0,
+      "bulk_to_bound": 0
+    }
+  },
+  "same_prepared_origin": true,
+  "passes_reversibility_prerequisite": false,
+  "binding_free_energy_kj_mol": null,
+  "details": {
+    "coarse": {
+      "xtc_sha256": "8243ded22ac2b9a56dfef9c415146e7dabbf72d25da094a83ab07ff8c4391ac0",
+      "sample_frames": 21,
+      "duration_ps": 1.0,
+      "contact_range_nm": [
+        0.25900965232979273,
+        0.2851140122828063
+      ],
+      "anchor_distance_change_range_nm": [
+        0.004067872215254842,
+        0.058619715653250526
+      ],
+      "pocket_rotamers": {
+        "VAL103_chi1": {
+          "bin_counts": {
+            "gauche_minus": 0,
+            "gauche_plus": 0,
+            "trans": 21
+          },
+          "adjacent_bin_changes": 0
+        },
+        "LEU118_chi1": {
+          "bin_counts": {
+            "gauche_minus": 21,
+            "gauche_plus": 0,
+            "trans": 0
+          },
+          "adjacent_bin_changes": 0
+        },
+        "LEU118_chi2": {
+          "bin_counts": {
+            "gauche_minus": 0,
+            "gauche_plus": 0,
+            "trans": 21
+          },
+          "adjacent_bin_changes": 0
+        }
+      }
+    },
+    "fine": {
+      "xtc_sha256": "779130fb9e36f65aa001f998c3e1a3bcd84454c645b5a7605eedf0e87677986e",
+      "sample_frames": 21,
+      "duration_ps": 1.0,
+      "contact_range_nm": [
+        0.2585440001237701,
+        0.2851140122828063
+      ],
+      "anchor_distance_change_range_nm": [
+        0.004157266041996288,
+        0.05575757341426735
+      ],
+      "pocket_rotamers": {
+        "VAL103_chi1": {
+          "bin_counts": {
+            "gauche_minus": 0,
+            "gauche_plus": 0,
+            "trans": 21
+          },
+          "adjacent_bin_changes": 0
+        },
+        "LEU118_chi1": {
+          "bin_counts": {
+            "gauche_minus": 21,
+            "gauche_plus": 0,
+            "trans": 0
+          },
+          "adjacent_bin_changes": 0
+        },
+        "LEU118_chi2": {
+          "bin_counts": {
+            "gauche_minus": 0,
+            "gauche_plus": 0,
+            "trans": 21
+          },
+          "adjacent_bin_changes": 0
+        }
+      }
+    }
+  },
+  "rotamer_reference": "https://pmc.ncbi.nlm.nih.gov/articles/PMC2788029/",
+  "model_options": {
+    "method": "PME",
+    "cutoff_nm": 1.0,
+    "lj_switch_nm": 0.9,
+    "ewald_error_tolerance": 1e-06
+  },
+  "prepared_sha256": "a90f77710000f82b41024049b4f17d9fae4959cfdec5d01ffab715b4c724af7b"
+}

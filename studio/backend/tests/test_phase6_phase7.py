@@ -1,8 +1,7 @@
-"""Comprehensive Verification Suite for Biology-MM v3.1.0 (Phase 6 & Isolated Phase 7 Quantum Plugin)."""
+"""Comprehensive Verification Suite for Biology-MM v3.1.0 Phase 6."""
 
 from __future__ import annotations
 
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,13 +15,6 @@ from biology_mm.drug_discovery import (
     dock_ligand_grid_mc_lbfgs,
     eval_beutler_softcore_alchemical,
     eval_constant_ph_titration,
-)
-from biology_mm.quantum_plugin import (
-    QMODE_NONADIABATIC,
-    QMODE_RPMD,
-    QMODE_SPIN,
-    QMODE_XTB,
-    QuantumPlugin,
 )
 from biology_mm.structural_bio import (
     DensityMap3D,
@@ -47,7 +39,7 @@ def _rel_grad_err(fn, pos: np.ndarray, eps: float = 1e-6) -> float:
     return float(np.max(np.abs(f_an - f_num))) / scale
 
 
-class TestPhase6AndPhase7(unittest.TestCase):
+class TestPhase6(unittest.TestCase):
     def test_6_1_1_mrc_mdff_bspline_and_differentiable_rscc(self) -> None:
         # Build smooth synthetic 3D density map & verify MRC2014 round-trip
         xs = np.linspace(0.0, 1.0, 11)
@@ -167,47 +159,6 @@ class TestPhase6AndPhase7(unittest.TestCase):
         )
         self.assertEqual(alc.status_code, 200, alc.text)
         self.assertEqual(alc.json()["n_alchemical_atoms"], 3)
-
-    def test_7_isolated_rust_quantum_plugin_c_abi(self) -> None:
-        from biology_mm.quantum_plugin import default_quantum_library_path
-
-        lib_path = os.environ.get("TRIUM_QUANTUM_LIB") or str(default_quantum_library_path())
-        if not lib_path or not Path(lib_path).is_file():
-            self.skipTest("TRIUM_QUANTUM_LIB not built in this environment")
-
-        # 7a: RPMD Cayley propagator & ZPE
-        with QuantumPlugin.load(QMODE_RPMD, n_dof=16, temperature_k=300.0, dt_ps=0.0005, library_path=lib_path) as qp:
-            qp.step_dof(100, 350_000.0, 0.0)
-            obs = qp.get_observables()
-            self.assertEqual(obs.step_count, 100)
-            self.assertGreater(obs.zpe_or_kinetic_kj_mol, 15.0)
-
-        # 7b: SCC-TB QM/MM embedded & exact momentum conservation
-        with QuantumPlugin.load(QMODE_XTB, n_dof=3, library_path=lib_path) as qp:
-            e, qf, mf = qp.eval_embedded(
-                qm_pos_nm=np.array([[0.0, 0.0, 0.0], [0.096, 0.0, 0.0], [-0.024, 0.093, 0.0]]),
-                qm_atomic_numbers=np.array([8, 1, 1], dtype=np.int32),
-                mm_pos_nm=np.array([[0.35, 0.12, -0.05], [0.42, -0.18, 0.10]]),
-                mm_charges=np.array([0.5, -0.5]),
-            )
-            self.assertTrue(np.isfinite(e))
-            net_f = np.sum(qf, axis=0) + np.sum(mf, axis=0)
-            self.assertLess(float(np.linalg.norm(net_f)), 1e-11)
-
-        # 7c: MASH Bloch-sphere nonadiabatic unitarity
-        with QuantumPlugin.load(QMODE_NONADIABATIC, n_dof=2, dt_ps=0.01, library_path=lib_path) as qp:
-            qp.step_dof(200, 0.5, 1.0)
-            obs = qp.get_observables()
-            self.assertAlmostEqual(obs.secondary_observable, 1.0, places=10)
-
-        # 7d: Radical-pair spin density matrix geomagnetic anisotropy
-        with QuantumPlugin.load(QMODE_SPIN, n_dof=8, library_path=lib_path) as qp:
-            qp.step_dof(400, 0.0, 50.0)
-            s0 = qp.get_observables().primary_observable
-            qp.step_dof(400, np.pi / 2.0, 50.0)
-            s90 = qp.get_observables().primary_observable
-            self.assertGreater(abs(s0 - s90), 0.01)
-
 
 if __name__ == "__main__":
     unittest.main()

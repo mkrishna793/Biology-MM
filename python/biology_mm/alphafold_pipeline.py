@@ -13,7 +13,7 @@ AlphaFold DB / ESMFold / ATLAS protein structures on a single laptop:
      Focus Zone on flexible loops (pLDDT < 70) or uncertain inter-domain hinges and computes
      smooth per-atom pLDDT-weighted harmonic scaffold restraints.
   5. `compute_per_residue_rmsf(...)` & `evaluate_atlas_flexibility(...)`: Kabsch-aligned
-     per-residue RMSF and Pearson/Spearman correlation against ATLAS reference MD dynamics.
+     per-residue RMSF and identity-aligned comparisons with supplied reference profiles.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ import math
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from numbers import Integral
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -129,9 +130,13 @@ class AlphaFoldEntry:
     pae_url: str = ""
 
 
+_ResidueKey = int | tuple[str, int, str]
+_ResidueLabels = Sequence[int | Sequence[str | int]]
+
+
 @dataclass
 class ATLASFlexibilityReport:
-    """Quantitative comparison between predicted MD RMSF and ATLAS reference RMSF."""
+    """Quantitative comparison between predicted MD RMSF and supplied reference RMSF."""
 
     target_id: str
     n_residues: int
@@ -140,6 +145,8 @@ class ATLASFlexibilityReport:
     rmse_ang: float
     mean_pred_rmsf_ang: float
     mean_ref_rmsf_ang: float
+    matching: str = "prealigned"
+    residue_ids: tuple[_ResidueKey, ...] | None = None
 
 
 def _http_get_text(url: str, timeout: float = 20.0) -> str:
@@ -558,16 +565,54 @@ def _kabsch_align(P: np.ndarray, Q: np.ndarray) -> np.ndarray:
     return (pc @ R.T) + np.mean(Q, axis=0, keepdims=True)
 
 
+def _residue_keys(residue_ids: _ResidueLabels, size: int, name: str) -> tuple[_ResidueKey, ...]:
+    if len(residue_ids) != size:
+        raise ValueError(f"{name} length ({len(residue_ids)}) must match the value count ({size})")
+    keys: list[_ResidueKey] = []
+    for value in residue_ids:
+        if isinstance(value, Integral) and not isinstance(value, (bool, np.bool_)):
+            keys.append(int(value))
+        elif (
+            (isinstance(value, (tuple, list)) and len(value) == 3)
+            or (isinstance(value, np.ndarray) and value.shape == (3,))
+        ):
+            chain, number, insertion = value
+            if (
+                not isinstance(chain, str) or not isinstance(insertion, str)
+                or not isinstance(number, Integral) or isinstance(number, (bool, np.bool_))
+            ):
+                raise ValueError(f"{name} entries must be integers or (chain, integer number, insertion code)")
+            keys.append((chain.strip(), int(number), insertion.strip()))
+        else:
+            raise ValueError(f"{name} entries must be integers or (chain, integer number, insertion code)")
+    if keys and any(isinstance(key, tuple) != isinstance(keys[0], tuple) for key in keys):
+        raise ValueError(f"{name} must use one residue identity format")
+    return tuple(keys)
+
+
 def compute_per_residue_rmsf(
     trajectory_nm: np.ndarray,
-    residue_ids: Optional[Sequence[int]] = None,
-) -> np.ndarray:
-    """Compute Kabsch-aligned per-residue RMSF in Ångströms from `(T, N, 3)` trajectory (nm)."""
+    residue_ids: _ResidueLabels | None = None,
+    *,
+    return_residue_ids: bool = False,
+) -> np.ndarray | tuple[np.ndarray, tuple[_ResidueKey, ...]]:
+    """Return Kabsch-aligned RMSF in Å for a `(T, N, 3)` trajectory in nm.
+
+    Group atom measurements by integer residue labels or by full keys
+    `(chain_id, residue_number, insertion_code)`. Use full keys for multiple
+    chains or insertion codes. Use an empty string for an absent insertion code.
+    Groups are returned in sorted key order. Pass `return_residue_ids=True`
+    with atom-level labels to receive the keys alongside their RMSF values.
+    With no labels, the result contains one value per atom in input order.
+    """
     traj = np.asarray(trajectory_nm, dtype=np.float64)
     if traj.ndim != 3 or traj.shape[2] != 3 or traj.shape[0] < 2:
         raise ValueError(f"Expected trajectory shape (T>=2, N, 3), got {traj.shape}")
 
     T, N, _ = traj.shape
+    if return_residue_ids and residue_ids is None:
+        raise ValueError("return_residue_ids requires atom-level residue_ids")
+    keys = _residue_keys(residue_ids, N, "residue_ids") if residue_ids is not None else None
     ref = traj[0]
     aligned = np.empty_like(traj)
     aligned[0] = ref
@@ -578,28 +623,56 @@ def compute_per_residue_rmsf(
     disp_sq = np.sum((aligned - mean_pos[None, :, :]) ** 2, axis=2)  # (T, N) nm^2
     atom_rmsf_ang = np.sqrt(np.mean(disp_sq, axis=0)) * 10.0
 
-    if residue_ids is None:
+    if keys is None:
         return atom_rmsf_ang.astype(np.float64)
 
-    res_arr = np.asarray(residue_ids, dtype=np.int32).reshape(-1)
-    if res_arr.size != N:
-        raise ValueError(f"residue_ids length ({res_arr.size}) must match N ({N})")
-    _, inv = np.unique(res_arr, return_inverse=True)
+    sorted_keys = tuple(sorted(set(keys)))
+    key_to_index = {key: index for index, key in enumerate(sorted_keys)}
+    inv = np.fromiter((key_to_index[key] for key in keys), dtype=np.intp, count=N)
     sums = np.bincount(inv, weights=atom_rmsf_ang)
     cnts = np.maximum(np.bincount(inv), 1)
-    return (sums / cnts).astype(np.float64)
+    values = (sums / cnts).astype(np.float64)
+    return (values, sorted_keys) if return_residue_ids else values
 
 
 def evaluate_atlas_flexibility(
     target_id: str,
     pred_rmsf_ang: np.ndarray,
     ref_rmsf_ang: np.ndarray,
+    *,
+    pred_residue_ids: _ResidueLabels | None = None,
+    ref_residue_ids: _ResidueLabels | None = None,
 ) -> ATLASFlexibilityReport:
-    """Evaluate Pearson r, Spearman rho, and RMSE between predicted and ATLAS reference RMSF."""
+    """Compare RMSF values in Å with a supplied reference profile.
+
+    Provide a unique key per value on both sides to match by residue identity.
+    The sets of identities must match exactly. Select an intentional common
+    subset before calling when either source has incomplete coverage.
+    Without keys, equal-length arrays must already share the same residue order.
+    This function computes statistics on caller-supplied data.
+    """
     p = np.asarray(pred_rmsf_ang, dtype=np.float64).reshape(-1)
     r = np.asarray(ref_rmsf_ang, dtype=np.float64).reshape(-1)
-    m = min(p.size, r.size)
-    p, r = p[:m], r[:m]
+    if not np.isfinite(p).all() or not np.isfinite(r).all():
+        raise ValueError("RMSF values must be finite")
+    if (pred_residue_ids is None) != (ref_residue_ids is None):
+        raise ValueError("provide both pred_residue_ids and ref_residue_ids")
+    keys = None
+    if pred_residue_ids is not None and ref_residue_ids is not None:
+        keys = _residue_keys(pred_residue_ids, p.size, "pred_residue_ids")
+        ref_keys = _residue_keys(ref_residue_ids, r.size, "ref_residue_ids")
+        pred_keys_set = set(keys)
+        ref_index = {key: index for index, key in enumerate(ref_keys)}
+        if len(pred_keys_set) != len(keys) or len(ref_index) != len(ref_keys):
+            raise ValueError("duplicate residue identities in RMSF comparison")
+        if pred_keys_set != ref_index.keys():
+            missing = len(pred_keys_set - ref_index.keys())
+            extra = len(ref_index.keys() - pred_keys_set)
+            raise ValueError(f"RMSF reference has {missing} missing and {extra} unmatched residue identities")
+        r = r[np.fromiter((ref_index[key] for key in keys), dtype=np.intp, count=len(keys))]
+    elif p.size != r.size:
+        raise ValueError("prealigned RMSF vectors must have equal length")
+    m = p.size
     if m < 3 or np.std(p) < 1e-12 or np.std(r) < 1e-12:
         pr, sr = 0.0, 0.0
     else:
@@ -614,4 +687,6 @@ def evaluate_atlas_flexibility(
         rmse_ang=rmse,
         mean_pred_rmsf_ang=float(np.mean(p)) if m > 0 else 0.0,
         mean_ref_rmsf_ang=float(np.mean(r)) if m > 0 else 0.0,
+        matching="residue_identity" if keys is not None else "prealigned",
+        residue_ids=keys,
     )

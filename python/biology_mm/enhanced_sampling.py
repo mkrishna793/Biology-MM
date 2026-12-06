@@ -26,6 +26,7 @@ import math
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from itertools import product
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -63,6 +64,111 @@ def _minimum_image_vec(dr: np.ndarray, box_nm: Optional[np.ndarray]) -> np.ndarr
         frac -= np.rint(frac)
         return frac @ H
     return dr
+
+
+def _unwrap_group(group_positions: np.ndarray, box_nm: Optional[np.ndarray]) -> np.ndarray:
+    """Place a periodic group in the central cell relative to its first atom."""
+    if box_nm is None or len(group_positions) < 2:
+        return group_positions
+    anchor = group_positions[0]
+    return anchor + _minimum_image_vec(group_positions - anchor, box_nm)
+
+
+class _PeriodicCell:
+    """Row-vector cell with unambiguous nearest lattice images."""
+
+    def __init__(self, box_nm: np.ndarray) -> None:
+        cell = np.asarray(box_nm, dtype=np.float64)
+        if cell.shape == (3,) and np.all(cell > 0):
+            cell = np.diag(cell)
+        if cell.shape != (3, 3) or not np.all(np.isfinite(cell)):
+            raise ValueError("Connected group CVs require positive cell lengths or a finite 3x3 row-vector cell")
+        if np.linalg.cond(cell) > 1e4:
+            raise ValueError("Connected group CV periodic cell is singular or ill-conditioned")
+        self.cell = cell
+        self.inverse = np.linalg.inv(cell)
+        if not np.all(np.isfinite(self.inverse)):
+            raise ValueError("Connected group CV periodic cell has a nonfinite inverse")
+        self.diagonal = np.count_nonzero(cell - np.diag(np.diag(cell))) == 0
+        self.reciprocal_norms = np.linalg.norm(self.inverse, axis=0)
+
+    def images(self, fractional_dr: np.ndarray) -> np.ndarray:
+        """Return lattice shifts that must be subtracted from the given displacements."""
+        center = np.rint(fractional_dr).astype(np.int64)
+        residual = fractional_dr - center
+        if self.diagonal:
+            if np.any(np.abs(np.abs(residual) - .5) <= 1e-12):
+                raise ValueError("Connected group CV has an ambiguous periodic image")
+            return center
+
+        shifts = center.copy()
+        for i, row in enumerate(residual):
+            distance = np.linalg.norm(row @ self.cell)
+            # If a candidate is nearer than this initial image, each of its
+            # fractional components is bounded by the corresponding reciprocal norm.
+            bounds = distance * self.reciprocal_norms + 1e-12
+            lower = np.ceil(row - bounds).astype(np.int64)
+            upper = np.floor(row + bounds).astype(np.int64)
+            if math.prod(int(n) for n in upper - lower + 1) > 4096:
+                raise ValueError("Connected group CV periodic cell has an excessively skew lattice basis")
+            candidates = np.array(list(product(*(range(a, b + 1) for a, b in zip(lower, upper)))))
+            vectors = (row - candidates) @ self.cell
+            squared = np.einsum("ij,ij->i", vectors, vectors)
+            best = int(np.argmin(squared))
+            if np.count_nonzero(np.isclose(squared, squared[best], rtol=1e-12, atol=0.0)) > 1:
+                raise ValueError("Connected group CV has an ambiguous periodic image")
+            shifts[i] += candidates[best]
+        return shifts
+
+
+class _GroupConnectivity:
+    """Cache the induced graph of a selected group and its traversal order."""
+
+    def __init__(self, indices: np.ndarray, bonds: Sequence[Tuple[int, int]]) -> None:
+        local = {int(atom): i for i, atom in enumerate(indices)}
+        if not local or min(local) < 0 or len(local) != len(indices):
+            raise ValueError("Connected group CVs require unique, nonnegative atom indices")
+        self.edges = []
+        neighbors = [[] for _ in indices]
+        seen_edges = set()
+        for i, j in bonds:
+            if i in local and j in local and i != j:
+                a, b = sorted((local[i], local[j]))
+                if (a, b) in seen_edges:
+                    continue
+                seen_edges.add((a, b))
+                index = len(self.edges)
+                self.edges.append((a, b))
+                neighbors[a].append((b, index, 1))
+                neighbors[b].append((a, index, -1))
+
+        self.traversal = []
+        queue = [0]
+        visited = {0}
+        for parent in queue:
+            for child, edge, sign in neighbors[parent]:
+                if child not in visited:
+                    visited.add(child)
+                    queue.append(child)
+                    self.traversal.append((parent, child, edge, sign))
+        self.connected = len(visited) == len(indices)
+        self.edges = np.asarray(self.edges, dtype=np.int64).reshape(-1, 2)
+
+    def unwrap(self, positions: np.ndarray, cell: _PeriodicCell) -> np.ndarray:
+        if not self.connected:
+            raise ValueError("Periodic group CV atoms must form a connected induced bond graph")
+        fractional = positions @ cell.inverse
+        if not np.all(np.isfinite(fractional)):
+            raise ValueError("Connected group CV positions must have finite fractional coordinates")
+        fractional %= 1.0
+        a, b = self.edges.T
+        shifts = cell.images(fractional[b] - fractional[a])
+        images = np.zeros(fractional.shape, dtype=np.int64)
+        for parent, child, edge, sign in self.traversal:
+            images[child] = images[parent] - sign * shifts[edge]
+        if np.any(images[b] - images[a] != -shifts):
+            raise ValueError("Periodic group CV bond cycle has inconsistent images or nonzero winding")
+        return (fractional + images) @ cell.cell
 
 
 def _wrap_periodic(diff: float, period: Optional[float]) -> float:
@@ -125,7 +231,15 @@ class DistanceCV(CollectiveVariable):
 
 
 class COMDistanceCV(CollectiveVariable):
-    """Center-of-mass distance between two atom index groups (nm)."""
+    """Center-of-mass distance between two atom index groups (nm).
+
+    With ``bonds`` (zero-based global topology pairs), periodic groups are
+    reconstructed one nearest-image bond at a time. Each selection must be
+    connected through selected atoms, and bonds must have unique closest
+    images with no winding cycles. Triclinic cells contain row lattice vectors.
+    With no bonds, the legacy first-atom image assumes a compact group within
+    half a cell in each fractional direction. Masses index the full system.
+    """
 
     def __init__(
         self,
@@ -133,10 +247,15 @@ class COMDistanceCV(CollectiveVariable):
         group_b: Sequence[int],
         masses: Optional[Sequence[float]] = None,
         name: str = "com_dist",
+        *,
+        bonds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> None:
-        self.group_a = np.asarray(group_a, dtype=np.int64)
-        self.group_b = np.asarray(group_b, dtype=np.int64)
+        self.group_a = np.array(group_a, dtype=np.int64)
+        self.group_b = np.array(group_b, dtype=np.int64)
         self.masses = None if masses is None else np.asarray(masses, dtype=np.float64)
+        self._connectivity = None if bonds is None else (
+            _GroupConnectivity(self.group_a, bonds), _GroupConnectivity(self.group_b, bonds),
+        )
         self.name = name
         self.periodic = None
 
@@ -156,9 +275,23 @@ class COMDistanceCV(CollectiveVariable):
         grad = np.zeros_like(pos)
         wa = self._weights(self.group_a)
         wb = self._weights(self.group_b)
-        com_a = np.sum(pos[self.group_a] * wa[:, None], axis=0)
-        com_b = np.sum(pos[self.group_b] * wb[:, None], axis=0)
-        dr = _minimum_image_vec(com_b - com_a, box_nm)
+        cell = None
+        if box_nm is not None and self._connectivity is not None:
+            cell = _PeriodicCell(box_nm)
+            graph_a, graph_b = self._connectivity
+            group_a = graph_a.unwrap(pos[self.group_a], cell)
+            group_b = graph_b.unwrap(pos[self.group_b], cell)
+        else:
+            group_a = _unwrap_group(pos[self.group_a], box_nm)
+            group_b = _unwrap_group(pos[self.group_b], box_nm)
+        com_a = np.sum(group_a * wa[:, None], axis=0)
+        com_b = np.sum(group_b * wb[:, None], axis=0)
+        dr = com_b - com_a
+        if cell is not None:
+            fractional_dr = (dr @ cell.inverse)[None, :]
+            dr = dr - cell.images(fractional_dr)[0] @ cell.cell
+        else:
+            dr = _minimum_image_vec(dr, box_nm)
         r = float(np.linalg.norm(dr))
         if r > 1e-12:
             u = dr / r
@@ -258,16 +391,25 @@ class DihedralCV(CollectiveVariable):
 
 
 class RadiusOfGyrationCV(CollectiveVariable):
-    """Mass-weighted Radius of Gyration R_g (nm) for a selected group of atoms."""
+    """Mass-weighted radius of gyration R_g (nm) for a selected group of atoms.
+
+    With ``bonds`` (zero-based global topology pairs), periodic reconstruction
+    follows the induced connected graph of selected atoms. See
+    ``COMDistanceCV`` for cell conventions and image requirements. Omitting
+    bonds uses the compact first-atom image. Masses index the full system.
+    """
 
     def __init__(
         self,
         indices: Sequence[int],
         masses: Optional[Sequence[float]] = None,
         name: str = "rg",
+        *,
+        bonds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> None:
-        self.indices = np.asarray(indices, dtype=np.int64)
+        self.indices = np.array(indices, dtype=np.int64)
         self.masses = None if masses is None else np.asarray(masses, dtype=np.float64)
+        self._connectivity = None if bonds is None else _GroupConnectivity(self.indices, bonds)
         self.name = name
         self.periodic = None
 
@@ -278,7 +420,10 @@ class RadiusOfGyrationCV(CollectiveVariable):
     ) -> Tuple[float, np.ndarray]:
         pos = np.asarray(positions_nm, dtype=np.float64)
         grad = np.zeros_like(pos)
-        sub = pos[self.indices]
+        if box_nm is not None and self._connectivity is not None:
+            sub = self._connectivity.unwrap(pos[self.indices], _PeriodicCell(box_nm))
+        else:
+            sub = _unwrap_group(pos[self.indices], box_nm)
         if self.masses is None:
             w = np.ones(len(self.indices), dtype=np.float64)
         else:
@@ -552,7 +697,19 @@ class EnhancedSamplingSuite:
         step: int = 0,
         time_ps: float = 0.0,
         record: bool = False,
+        *,
+        validate_geometry: bool = False,
     ) -> Tuple[float, np.ndarray, Dict[str, float]]:
+        if validate_geometry:
+            # A later invalid CV must fail before an earlier bias deposits a
+            # hill or changes its work history.
+            cv_by_identity = {id(cv): cv for cv in self.cvs.values()}
+            for bias in self.biases:
+                cv = getattr(bias, "cv", None)
+                if cv is not None:
+                    cv_by_identity[id(cv)] = cv
+            for cv in cv_by_identity.values():
+                cv.evaluate(positions_nm, box_nm=box_nm)
         total_energy = 0.0
         total_forces = np.zeros_like(positions_nm, dtype=np.float64)
         obs: Dict[str, float] = {"step": float(step), "time_ps": float(time_ps)}
@@ -609,7 +766,16 @@ class PLUMEDParser:
         return out
 
     @classmethod
-    def from_text(cls, text: str, one_based: bool = True, temperature_K: float = 300.0) -> EnhancedSamplingSuite:
+    def from_text(
+        cls,
+        text: str,
+        one_based: bool = True,
+        temperature_K: float = 300.0,
+        *,
+        bonds: Optional[Sequence[Tuple[int, int]]] = None,
+        masses: Optional[Sequence[float]] = None,
+    ) -> EnhancedSamplingSuite:
+        """Build biases, optionally supplying zero-based global topology and masses to GYRATION."""
         suite = EnhancedSamplingSuite()
         offset = 1 if one_based else 0
 
@@ -647,7 +813,7 @@ class PLUMEDParser:
                 suite.add_cv(DihedralCV(atoms[0], atoms[1], atoms[2], atoms[3], name=name))
             elif cmd == "GYRATION":
                 atoms = cls._parse_int_list(kv["ATOMS"], offset)
-                suite.add_cv(RadiusOfGyrationCV(atoms, name=name))
+                suite.add_cv(RadiusOfGyrationCV(atoms, masses=masses, name=name, bonds=bonds))
             elif cmd == "COORDINATION":
                 ga = cls._parse_int_list(kv["GROUPA"], offset)
                 gb = cls._parse_int_list(kv["GROUPB"], offset)

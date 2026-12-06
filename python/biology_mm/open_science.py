@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from .enhanced_sampling import EnhancedSamplingSuite
+from .phase4_polarization_npt import _reversible_volume_ratio, _scale_molecular_coordinates
 from .trajectory_io import DCDWriter, XTCWriter, write_pdb_topology
 
 __all__ = [
@@ -464,29 +465,34 @@ class OpenScienceEngine:
         return float(pot), float(bias_e), forces, float(virial), cv_obs
 
     def _mc_barostat_attempt(self) -> bool:
-        """Isotropic Monte Carlo barostat move (OpenMM/AMBER NPT style)."""
+        """Isotropic NPT Metropolis-Hastings move with a uniform fractional trial."""
         if self.box is None:
             return False
         vol_old = self.volume_nm3()
         if vol_old <= 0.0:
             return False
-        dV = self.rng.uniform(-1.0, 1.0) * self.params.barostat_max_dV_frac * vol_old
-        vol_new = vol_old + dV
-        if vol_new <= 0.1 * vol_old:
+        limit = self.params.barostat_max_dV_frac
+        delta = float(self.rng.uniform(-1.0, 1.0) * limit)
+        ratio = _reversible_volume_ratio(delta, limit, minimum_ratio=0.1)
+        if ratio is None:
             return False
-        scale = (vol_new / vol_old) ** (1.0 / 3.0)
+        scale = ratio ** (1.0 / 3.0)
         box_new = self.box * scale
-        pos_new = self.positions.copy()
 
         # Scale molecular centers of mass (preserving rigid/bonded internal geometries)
         if self.top.molecule_groups:
-            for grp in self.top.molecule_groups:
-                w = self.masses[grp]
-                com = np.sum(pos_new[grp] * w[:, None], axis=0) / float(np.sum(w))
-                pos_new[grp] += com * (scale - 1.0)
+            box_diag = self._box_diag(self.box)
+            if box_diag is None:
+                return False
+            pos_new, _, reversible = _scale_molecular_coordinates(
+                self.positions, box_diag, np.full(3, scale), self.top.molecule_groups,
+                self.masses, require_reversible=True,
+            )
+            if not reversible:
+                return False
             n_mol = len(self.top.molecule_groups)
         else:
-            pos_new *= scale
+            pos_new = self.positions * scale
             n_mol = self.top.n_atoms
 
         pot_new, bias_new, f_new, vir_new, _ = self.compute_forces(
@@ -495,8 +501,10 @@ class OpenScienceEngine:
         dU = (pot_new + bias_new) - (self._last_pot + self._last_bias)
         p_ext_kj = self.params.pressure_bar / _KJ_MOL_NM3_TO_BAR
         kT = _KB * max(1.0, self.params.temperature_K)
-        dW = dU + p_ext_kj * dV - n_mol * kT * math.log(vol_new / vol_old)
-        if dW <= 0.0 or self.rng.random() < math.exp(-dW / kT):
+        dW = dU + p_ext_kj * (vol_old * delta)
+        # q(V | V') / q(V' | V) = V / V' for uniform fractional trials.
+        log_acceptance = -dW / kT + (n_mol - 1) * math.log(ratio)
+        if log_acceptance >= 0.0 or self.rng.random() < math.exp(log_acceptance):
             self.box = box_new
             self.positions = pos_new
             self._last_pot = pot_new

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import ast
-import contextlib
 import io
 import math
+import sys
 import threading
 import time
 import traceback
@@ -96,6 +96,10 @@ class SandboxSecurityError(ValueError):
     """Raised when user code violates AST or import sandbox rules."""
 
 
+class _CodeDeadlineExpired(BaseException):
+    """Stop Python code without treating timeout as a script error."""
+
+
 def _is_allowed_module(module_name: str) -> bool:
     if not module_name:
         return False
@@ -138,6 +142,8 @@ def validate_user_ast(code: str) -> ast.Module:
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in BLOCKED_BUILTINS:
                 raise SandboxSecurityError(f"Disallowed builtin call: '{node.func.id}'")
+        elif isinstance(node, ast.ExceptHandler) and node.type is None:
+            raise SandboxSecurityError("Use an explicit exception type instead of bare except in Code Lab")
 
     return tree
 
@@ -294,9 +300,11 @@ def execute_user_code(
     current_session: Optional[Any] = None,
 ) -> Tuple[Dict[str, Any], Optional[SimulationSession]]:
     """
-    Validate and execute user Python code in a restricted sandbox with timeout.
+    Execute Code Lab Python with a cooperative bytecode deadline.
 
     Returns `(CodeRunResult_dict, optional_SimulationSession)`.
+    Calls into native code can run beyond the Python deadline. Code Lab is a
+    local trusted-code feature and does not provide process isolation.
     """
     t0 = time.perf_counter()
     if not isinstance(code, str) or not code.strip():
@@ -323,8 +331,16 @@ def execute_user_code(
 
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
+    builtins = _build_restricted_builtins()
+
+    def capture_print(*values, **options):
+        if options.get("file") is None:
+            options["file"] = stdout_buf
+        print(*values, **options)
+
+    builtins["print"] = capture_print
     exec_globals: Dict[str, Any] = {
-        "__builtins__": _build_restricted_builtins(),
+        "__builtins__": builtins,
         "__name__": "__studio_lab__",
         "np": np,
         "math": math,
@@ -336,18 +352,34 @@ def execute_user_code(
         exec_globals["session"] = current_session
     exec_locals: Dict[str, Any] = {}
     err_holder: Dict[str, Optional[str]] = {"error": None}
+    budget_s = max(0.05, float(timeout_s))
+    deadline = time.perf_counter() + budget_s
+    timeout_error = f"Execution timed out after {float(timeout_s):.1f}s"
+
+    def check_deadline(frame, _event, _argument):
+        if frame.f_code.co_filename != compiled.co_filename:
+            return None
+        if time.perf_counter() >= deadline:
+            raise _CodeDeadlineExpired
+        return check_deadline
 
     def _runner() -> None:
         try:
-            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
-                exec(compiled, exec_globals, exec_locals)  # noqa: S102 - AST & builtin restricted sandbox
+            sys.settrace(check_deadline)
+            exec(compiled, exec_globals, exec_locals)  # noqa: S102 - AST & builtin restricted sandbox
+        except _CodeDeadlineExpired:
+            err_holder["error"] = timeout_error
         except Exception as exc:
             err_holder["error"] = f"{type(exc).__name__}: {exc}"
             stderr_buf.write(traceback.format_exc())
+        finally:
+            sys.settrace(None)
 
-    worker = threading.Thread(target=_runner, daemon=True)
+    worker = threading.Thread(target=_runner, daemon=True, name="bmm-code-lab")
     worker.start()
-    worker.join(timeout=max(0.05, float(timeout_s)))
+    # Give the interpreter a chance to acknowledge its deadline before
+    # returning. A synchronous native call cannot be interrupted here.
+    worker.join(timeout=budget_s + 0.1)
 
     elapsed_ms = (time.perf_counter() - t0) * 1e3
     if worker.is_alive():
@@ -355,7 +387,7 @@ def execute_user_code(
             "ok": False,
             "stdout": stdout_buf.getvalue(),
             "stderr": stderr_buf.getvalue(),
-            "error": f"Execution timed out after {float(timeout_s):.1f}s",
+            "error": timeout_error + ". A synchronous call may still be returning.",
             "elapsed_ms": round(elapsed_ms, 3),
         }, None
 

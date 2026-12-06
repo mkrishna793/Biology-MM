@@ -367,6 +367,50 @@ using .FoundationCore.Alchemical
         end
     end
 
+    @testset "BAR with unequal counts and extreme work" begin
+        for (nf, nr) in ((4, 4), (16, 4), (4, 16))
+            result = estimate_bar(fill(2.0, nf), fill(-2.0, nr), 1.0)
+            @test result.converged
+            @test result.delta_f ≈ 2.0 atol = 1e-12
+        end
+
+        # Exact state populations in a two-level system. The partition
+        # functions have ratio (1 + 1/3) / 2, independent of sample counts.
+        beta = 0.7
+        gap = log(3.0) / beta
+        forward = vcat(zeros(10), fill(gap, 10))
+        reverse = vcat(zeros(6), fill(-gap, 2))
+        expected = log(1.5) / beta
+        @test estimate_bar(forward, reverse, beta).delta_f ≈ expected atol = 1e-12
+        @test estimate_bar(reverse, forward, beta).delta_f ≈ -expected atol = 1e-12
+
+        # Both raw logistic sums round to the sample count here. The leading
+        # terms of their complements balance at f = 100.
+        result = estimate_bar([-1000.0, -2000.0], [-1200.0, -3000.0], 1.0)
+        @test result.converged
+        @test result.delta_f ≈ 100.0 atol = 1e-10
+        @test log(result.se) ≈ 550.0 - 0.5 * log(2.0) atol = 1e-10
+
+        # One lower and two upper thresholds give a finite multiplicity
+        # offset even when all three logistic tails are far below underflow.
+        result = estimate_bar([-1e200, 1e200], [-1e200], 1.0)
+        @test result.converged
+        @test result.delta_f ≈ 0.5 * log(2.0) atol = 1e-12
+
+        # This outlier contributes zero at the root. The other terms give
+        # 2s = 3(1 - s), where s is the forward acceptance probability.
+        result = estimate_bar([2.0, 2.0, 1e200], fill(-2.0, 3), 1.0)
+        @test result.converged
+        @test result.delta_f ≈ 2.0 + log(1.5) atol = 1e-12
+
+        # At vanishing beta, all pooled work thresholds have equal weight.
+        thresholds = [0.0, 2.0, 5.0, 1.0, 4.0]
+        result = estimate_bar(thresholds[1:3], -thresholds[4:5], 1e-18)
+        @test result.converged
+        @test result.delta_f ≈ mean(thresholds) atol = 1e-12
+        @test result.se ≈ norm(thresholds .- mean(thresholds)) / length(thresholds) atol = 1e-12
+    end
+
     @testset "5. Shifted-Harmonic Analytical Benchmark (TI, FEP, BAR, MBAR)" begin
         # Analytical system:
         # U_λ(x, y) = 0.5 * k * (x - λ a)^2 + 0.5 * (1 + λ) * k2 * y^2

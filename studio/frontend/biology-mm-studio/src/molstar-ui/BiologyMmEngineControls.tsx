@@ -371,7 +371,7 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
           <Button
             className="bmm-msp-relax-btn"
             onClick={() => void store.relaxClashes()}
-            disabled={!snap.sessionId || snap.isBusy || snap.isRelaxing}
+            disabled={!snap.sessionId || snap.isBusy || snap.isRelaxing || snap.metrics?.force_model?.kind === 'authored_amber'}
             title="Run soft-core steepest-descent relaxation to resolve steric clashes before MD integration"
           >
             {snap.isRelaxing ? 'Relaxing Clashes...' : 'Relax Clashes (Soft-Core)'}
@@ -389,6 +389,9 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
   private renderScaleTab(store: BiologyMmStudioStore) {
     const snap = store.getSnapshot();
     const m = snap.metrics;
+    if (m?.force_model?.kind === 'authored_amber') {
+      return <p className="bmm-msp-hint">Authored AMBER uses a fixed cell with full-precision OpenMM dynamics.</p>;
+    }
     const ms = m?.multiscale ?? snap.multiscale;
     const isCompact = m?.storage_mode === 'symmetry-compact' || m?.storage_mode === 'tryte-all-atom' || m?.storage_mode === 'ternary-compact';
     const totalN = m?.n_atoms ?? snap.frameStats.nAtoms;
@@ -646,6 +649,7 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
 
   private renderRunTab(store: BiologyMmStudioStore) {
     const snap = store.getSnapshot();
+    const authoredAmber = snap.metrics?.force_model?.kind === 'authored_amber';
     const currentStep = snap.metrics?.step ?? 0;
     const historySteps = snap.metrics?.history_steps ?? [];
     const minStep = historySteps.length > 0 ? historySteps[0] : 0;
@@ -726,7 +730,7 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
                 className="msp-form-control"
                 aria-label="Target Temperature (K)"
                 value={this.state.tempInput}
-                min={1}
+                min={0}
                 step={10}
                 onChange={(e: ChangeEvent<HTMLInputElement>) =>
                   this.setState({ tempInput: e.target.value })
@@ -738,8 +742,8 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
                 disabled={!snap.sessionId}
                 onClick={() =>
                   void store.steer({
-                    temperature: Math.max(1, Number(this.state.tempInput) || 300),
-                    efield_z: Number(this.state.efieldInput) || 0,
+                    temperature: Math.max(0, Number(this.state.tempInput)),
+                    ...(authoredAmber ? {} : { efield_z: Number(this.state.efieldInput) || 0 }),
                   })
                 }
               >
@@ -757,6 +761,7 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
               className="msp-form-control"
               aria-label="Electric Field Z (V/nm)"
               title="Electric Field Z (V/nm)"
+              disabled={authoredAmber}
               value={this.state.efieldInput}
               step={0.05}
               onChange={(e: ChangeEvent<HTMLInputElement>) =>
@@ -778,7 +783,7 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
               }
             >
               {COLOR_MODE_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
+                <option key={opt.value} value={opt.value} disabled={authoredAmber && opt.value === 'atomic-stress'}>
                   {opt.label}
                 </option>
               ))}
@@ -932,6 +937,9 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
 
   private renderLabTab(store: BiologyMmStudioStore) {
     const snap = store.getSnapshot();
+    if (snap.metrics?.force_model?.kind === 'authored_amber') {
+      return <p className="bmm-msp-hint">The active session uses the original AMBER force field. Load a generic model to compile a radial potential.</p>;
+    }
 
     return (
       <div className="bmm-tab-body">
@@ -999,7 +1007,7 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
             {snap.compilingPhysics ? 'Compiling Spline...' : 'Compile U(r) Spline'}
           </Button>
           <div className="bmm-msp-hint">
-            Variables: <code>r</code>, <code>eps</code>, <code>sig</code>. Tabulated into GPU spline LUT on compile.
+            Variables: <code>r</code>, <code>eps</code>, <code>sig</code>. Compiled into a force-shifted radial table for the CPU engine.
           </div>
         </div>
       </div>
@@ -1011,7 +1019,7 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
     if (!store) return null;
     const snap = store.getSnapshot();
 
-    const hardwareBackend = snap.capabilities?.hardware?.backend ?? snap.metrics?.backend ?? 'CPU';
+    const hardwareBackend = snap.metrics?.force_model?.backend ?? snap.metrics?.backend ?? snap.capabilities?.hardware?.backend ?? 'CPU';
     const currentStep = snap.metrics?.step ?? 0;
     const ramMb = snap.metrics?.ram_mb;
     const hasRam = ramMb !== undefined && Number.isFinite(ramMb);
@@ -1073,7 +1081,7 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
           <input
             type="text"
             className="msp-form-control"
-            placeholder="PyMOL> af P69905 | gbsa on | hmr on | temp 350 | scale 2 | zoom"
+            placeholder="Studio> af P69905 | gbsa on | hmr on | temp 350 | scale 2 | zoom"
             value={this.state.quickCmd}
             onChange={(e: ChangeEvent<HTMLInputElement>) => this.setState({ quickCmd: e.target.value })}
             onKeyDown={(e) => {
@@ -1084,7 +1092,7 @@ export class BiologyMmEngineControls extends CollapsableControls<CollapsableProp
               }
             }}
             style={{ flex: 1, fontFamily: 'monospace', fontSize: '11px' }}
-            title="PyMOL-style command bar: af <UniProt>, gbsa on/off, hmr on/off, temp <K>, scale <n>, step <N>, export dcd|xtc|pdb, zoom"
+            title="Studio command bar: af <UniProt>, gbsa on/off, hmr on/off, temp <K>, scale <n>, step <N>, export dcd|xtc|pdb, zoom"
           />
         </div>
         {this.state.quickCmdStatus && (

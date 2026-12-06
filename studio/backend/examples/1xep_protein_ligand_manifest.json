@@ -1,0 +1,209 @@
+{
+  "schema_version": 1,
+  "entry_point": "studio/backend/examples/molecular_campaign_protein_ligand.py",
+  "provenance": {
+    "structure_id": "1XEP",
+    "structure_url": "https://www.rcsb.org/structure/1XEP",
+    "solute_model": "committed ff14SB protein and OpenFF catechol parameters",
+    "solute_openff_version": "unrecorded by upstream; AMBER parameter bytes pinned",
+    "source_sha256": {
+      "protein_ligand.pdb": "719f7f5c41b7d1847d512b08d659c4c955e4badeae1c8e70e6f0bf1e88feb1fe",
+      "protein_ligand.prmtop": "4e9c9333c25987fa0a5a1ca710db3ed2244079a4103af18d9b22298062046d1c",
+      "protein_ligand.inpcrd": "bda9d2e1311aca352314d9f1ffef1ab12dfa3e87d0392722d5b4a956ef4a799f",
+      "PROVENANCE.json": "09c4e7a6cb19d889ab5dd8ce3aed4b1b5d1000834561c2c4209e99ff5aa380ed"
+    },
+    "solvent_model": "Flexible TIP3P and neutralizing Joung\u2013Cheatham chloride; no added salt",
+    "solvent_xml": "amber14/tip3p.xml",
+    "solvent_xml_sha256": "3f4b188dbcb6c02863230eaca231e927fb6bf3307ce947d8a50d0f46f6dd83d9",
+    "openmm_version": "8.6.1",
+    "parmed_version": "4.3.1",
+    "packing": {
+      "box": "orthorhombic",
+      "padding_nm": 0.6,
+      "counterion_seed": 9273
+    },
+    "cutoff_nm": 1.0,
+    "short_trajectory_geometry_limits": {
+      "nearest_protein_catechol_heavy_atom_nm": [
+        0.16,
+        0.5
+      ],
+      "max_catechol_ring_bond_change_from_crystal_nm": 0.035
+    },
+    "campaign_options": {
+      "duration_ps": 1.0,
+      "dt_ps": 0.001,
+      "sample_ps": 0.05,
+      "warmup_ps": 0.5,
+      "temperature_k": 298.0,
+      "seed": 9273,
+      "lj_switch_width_nm": 0.1,
+      "ewald_error_tolerance": 1e-06,
+      "min_iterations": 3000,
+      "max_wall_seconds": 2500,
+      "prepared_from": null
+    }
+  },
+  "platform": {
+    "machine": "Apple M5",
+    "physical_unified_memory_gib": 24,
+    "python": "3.12.16",
+    "openmm_force_platform": "Reference",
+    "concurrent_verification": true
+  },
+  "topology": {
+    "particles": 15643,
+    "constraints": 0,
+    "exceptions": 27241,
+    "excluded_pairs": 20403,
+    "scaled_1_4_pairs": 6838,
+    "bonds": 11315,
+    "angles": 9088,
+    "torsions": 8849
+  },
+  "periodic_box_nm": [
+    5.185000000000001,
+    5.3204,
+    6.187100000000001
+  ],
+  "protocol": {
+    "cell_control": "fixed",
+    "production_integrator": "velocity_verlet",
+    "production_ensemble": "NVE",
+    "production_timesteps_ps": [
+      0.001,
+      0.0005
+    ],
+    "production_duration_ps_each": 1.0,
+    "sample_every_ps": 0.05,
+    "minimization_max_iterations": 3000,
+    "minimization_rms_force_limit_kj_mol_nm": 10.0
+  },
+  "nonbonded": {
+    "method": "PME",
+    "cutoff_nm": 1.0,
+    "lj_switch_nm": 0.9,
+    "ewald_error_tolerance": 1e-06
+  },
+  "acceptance": {
+    "force_abs": 0.003,
+    "force_rel": 1e-05,
+    "energy_per_atom": 0.0001,
+    "nve_per_atom": 0.1,
+    "halving_ratio": 0.4
+  },
+  "generated_input_sha256": {
+    "model.prmtop": "32e426e47478b0cf5a091a39f1f632287f0aeab39159dfd79a1e00cc4edb6d06",
+    "initial.rst7": "c7dcfca8db3def848178276ec745d67346a8ac2225a6c361999f57b2f4af9c4f",
+    "prepared.rst7": "a90f77710000f82b41024049b4f17d9fae4959cfdec5d01ffab715b4c724af7b"
+  },
+  "generated_prmtop_payload_sha256_without_timestamp_header": "edd21fcd46572c4e96d9bd6ca33a6fa9a90e74fbb2513dad54186e737c6966e1",
+  "minimization": {
+    "converged": true,
+    "rms_force_after": 4.976346246778845,
+    "energy_before": 161418.47296622657,
+    "energy_after": -253957.6351243854
+  },
+  "preparation": {
+    "Studio_BAOAB_ps": 0.5,
+    "steps": 1000,
+    "dt_ps": 0.0005,
+    "target_K": 298.0,
+    "sampled_K": {
+      "mean": 161.425835719694,
+      "block_means": [
+        145.65285150527254,
+        153.3261832711901,
+        160.73785744923407,
+        170.069065886038,
+        177.34322048673525
+      ],
+      "approximate_block_duration_ps": 0.1,
+      "descriptive_block_se": 5.669802820407447
+    },
+    "langevin_friction_ps_inverse": 0.5
+  },
+  "cold_reference": {
+    "force_component_abs_kj_mol_nm": 0.0001654067891649902,
+    "force_relative_norm": 2.9322250897406182e-09,
+    "energy_abs_per_atom_kj_mol": 1.017034034393735e-08
+  },
+  "minimized_reference": {
+    "force_component_abs_kj_mol_nm": 5.643765101126519e-05,
+    "force_relative_norm": 4.605800493572918e-06,
+    "energy_abs_per_atom_kj_mol": 3.2502775706999986e-08
+  },
+  "status": "passed",
+  "fine_to_coarse_nve_band": 0.2724572904357269,
+  "elapsed_wall_seconds": 1819.3774405830045,
+  "peak_process_rss_bytes": 801587200,
+  "fresh_amber_restart": {
+    "q_delta_nm": 4.999924030357761e-09,
+    "v_delta_nm_ps": 1.0227153887654161e-07,
+    "continued_force_error_kj_mol_nm": 0.008129388388738334
+  },
+  "coarse": {
+    "dt_ps": 0.001,
+    "steps": 1000,
+    "duration_ps": 1.0,
+    "nve_band_kj_mol_atom": 0.0031692006916165475,
+    "nve_end_kj_mol_atom": 0.0007073780396642863,
+    "nve_slope_kj_mol_atom_ps": 0.00025795789059053064,
+    "reference": {
+      "sample_count": 3,
+      "force_component_abs_kj_mol_nm": 5.9084857639390975e-05,
+      "force_relative_norm": 3.5128762552452616e-08,
+      "energy_abs_per_atom_kj_mol": 3.2292178060466743e-08
+    },
+    "max_single_step_q_error_nm": 1.892708212380967e-11,
+    "max_single_step_v_error_nm_ps": 3.579617124938039e-08,
+    "exports": {
+      "frames": 23,
+      "pdb_atoms": 15643,
+      "xtc_precision_nm": 0.001
+    },
+    "public_step_seconds_per_step": 0.334626111502992,
+    "ligand_geometry_sampled_range": {
+      "nearest_protein_catechol_heavy_atom_nm": {
+        "min": 0.25900965232979273,
+        "max": 0.2851140122828063
+      },
+      "max_catechol_ring_bond_change_from_crystal_nm": {
+        "min": 0.0021621916280044617,
+        "max": 0.007184487727214084
+      }
+    }
+  },
+  "fine": {
+    "dt_ps": 0.0005,
+    "steps": 2000,
+    "duration_ps": 1.0,
+    "nve_band_kj_mol_atom": 0.0008634718332848763,
+    "nve_end_kj_mol_atom": -0.0005482400218418978,
+    "nve_slope_kj_mol_atom_ps": -0.00013833502095414812,
+    "reference": {
+      "sample_count": 3,
+      "force_component_abs_kj_mol_nm": 5.863885598955676e-05,
+      "force_relative_norm": 3.5802679550637206e-08,
+      "energy_abs_per_atom_kj_mol": 3.2292178060466743e-08
+    },
+    "max_single_step_q_error_nm": 4.731326441742567e-12,
+    "max_single_step_v_error_nm_ps": 1.8618118713398246e-08,
+    "exports": {
+      "frames": 23,
+      "pdb_atoms": 15643,
+      "xtc_precision_nm": 0.001
+    },
+    "public_step_seconds_per_step": 0.3820962516044965,
+    "ligand_geometry_sampled_range": {
+      "nearest_protein_catechol_heavy_atom_nm": {
+        "min": 0.2585440001237701,
+        "max": 0.2851140122828063
+      },
+      "max_catechol_ring_bond_change_from_crystal_nm": {
+        "min": 0.0025093955863496886,
+        "max": 0.006628381151679824
+      }
+    }
+  }
+}

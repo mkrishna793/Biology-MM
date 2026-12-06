@@ -6,7 +6,10 @@ end
 @testset "prepared AMBER CLI execution" begin
     repo = normpath(joinpath(@__DIR__, "..", ".."))
     python = let p = get(ENV, "CHEM_PYTHON", "")
-        !isempty(p) ? p : something(Sys.which("python3"), Sys.which("python"), "python3")
+        venv_py = joinpath(get(ENV, "BIOLOGY_MM_TOOLS_DIR", joinpath(homedir(), ".cache", "biology-mm")),
+                           ".venv", "bin", "python")
+        !isempty(p) ? p :
+        (isfile(venv_py) ? venv_py : something(Sys.which("python3"), Sys.which("python"), "python3"))
     end
     mktempdir() do dir
         parm = joinpath(repo,"wrappers","python","tests","systems","DNA_mbondi3.prmtop")

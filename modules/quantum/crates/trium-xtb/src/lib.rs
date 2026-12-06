@@ -1,4 +1,5 @@
-//! Sub-Phase 7b: Self-Consistent Charge Tight-Binding (SCC-TB) + D4 Dispersion + MM Embedding.
+//! Experimental scalar charge equilibration with damped dispersion and point-charge embedding.
+//! The historical crate name is retained for compatibility.
 
 pub const COULOMB_KJ_NM_MOL: f64 = 138.935458;
 
@@ -40,7 +41,7 @@ pub struct XtbEmbeddedResult {
     pub scc_residual: f64,
 }
 
-/// Evaluate SCC-TB + D4 dispersion embedded in MM electrostatic point charges.
+/// Evaluate the scalar-charge prototype embedded in MM electrostatic point charges.
 /// Guarantees exact Newton 3rd-law QM+MM total momentum conservation: sum(F_qm) + sum(F_mm) == 0.
 pub fn eval_scc_tb_embedded(
     qm_pos: &[[f64; 3]],

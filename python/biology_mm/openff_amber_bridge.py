@@ -327,28 +327,58 @@ def export_amber_prmtop_inpcrd(
     params: OpenParameterSet,
     title: str = "BIOLOGY-MM OPEN-SCIENCE SYSTEM",
 ) -> Tuple[str, str]:
-    """Export an `OpenParameterSet` to standard AMBER7 `.prmtop` and `.inpcrd` text strings."""
+    """Write AMBER7 topology/restart for LJ, charges, and harmonic bonds and angles.
+
+    Uses AMBER bonded-neighbor exclusions. Periodic cells must be axis-aligned
+    orthorhombic, with the atoms of each bonded molecule consecutive in input
+    order. This format does not encode runtime cutoffs or custom potentials.
+    """
     n = len(params.elements)
+    if n == 0 or any(len(values) != n for values in (
+        params.atom_names, params.residue_names, params.residue_ids, params.positions_nm,
+        params.masses_amu, params.charges_e, params.sigma_nm, params.epsilon_kj_mol,
+    )):
+        raise ValueError("AMBER export needs one coordinate and parameter record per atom")
+    if params.dihedrals:
+        raise ValueError("AMBER export does not support torsions and their 1–4 scaling")
+    box_a = None
+    if params.box_nm is not None:
+        box = np.asarray(params.box_nm, dtype=np.float64)
+        if box.shape != (3, 3) or not np.isfinite(box).all():
+            raise ValueError("AMBER export needs a finite 3x3 box matrix")
+        diagonal = np.diag(box)
+        if np.any(diagonal <= 0.0) or not np.array_equal(box, np.diag(diagonal)):
+            raise ValueError("AMBER export supports axis-aligned orthorhombic cells")
+        box_a = diagonal * 10.0
+
+    periodic_elements = (
+        "X H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn "
+        "Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr "
+        "Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra "
+        "Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og"
+    )
+    by_symbol = {symbol.upper(): number for number, symbol in enumerate(periodic_elements.split())}
+    elements = [str(symbol).strip().upper() for symbol in params.elements]
+    try:
+        atomic_numbers = [by_symbol[symbol] for symbol in elements]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported element in AMBER export: {exc.args[0]}") from exc
+
     # AMBER internal charge scaling: q_amber = q_e * 18.2223
     amber_q = params.charges_e * 18.2223
 
-    # Build unique LJ atom types by element
-    unique_types: List[str] = []
+    # Atoms of the same element can have different authored LJ parameters.
+    unique_types: Dict[Tuple[str, float, float], int] = {}
     type_index: List[int] = []
-    for el in params.elements:
-        if el not in unique_types:
-            unique_types.append(el)
-        type_index.append(unique_types.index(el) + 1)  # 1-based AMBER IAC
+    for el, sigma, epsilon in zip(elements, params.sigma_nm, params.epsilon_kj_mol):
+        pair = (el, float(sigma), float(epsilon))
+        type_index.append(unique_types.setdefault(pair, len(unique_types) + 1))
     ntypes = len(unique_types)
 
     # Lorentz-Berthelot combining rules for AMBER ACOEF / BCOEF (kcal/mol, Angstrom)
     kj_to_kcal = 1.0 / 4.184
-    type_sig_a = np.array([
-        float(params.sigma_nm[params.elements.index(t)]) * 10.0 for t in unique_types
-    ], dtype=np.float64)
-    type_eps_kcal = np.array([
-        float(params.epsilon_kj_mol[params.elements.index(t)]) * kj_to_kcal for t in unique_types
-    ], dtype=np.float64)
+    type_sig_a = [sigma * 10.0 for _, sigma, _ in unique_types]
+    type_eps_kcal = [epsilon * kj_to_kcal for _, _, epsilon in unique_types]
 
     acoef: List[float] = []
     bcoef: List[float] = []
@@ -390,33 +420,65 @@ def export_amber_prmtop_inpcrd(
     # Residues
     res_labels: List[str] = []
     res_ptrs: List[int] = []
-    last_rid = None
+    last_residue = None
     for idx, (rname, rid) in enumerate(zip(params.residue_names, params.residue_ids)):
-        if rid != last_rid:
+        residue = (rname, rid)
+        if residue != last_residue:
             res_labels.append(rname[:4])
             res_ptrs.append(idx + 1)
-            last_rid = rid
+            last_residue = residue
 
     # Bond sections (BONDS_WITHOUT_HYDROGEN / BONDS_INC_HYDROGEN)
     bond_k_kcal = [b[2] * kj_to_kcal * 0.01 * 0.5 for b in params.bonds]  # kJ/mol/nm^2 -> kcal/mol/A^2 (AMBER 1/2 absorbed)
     bond_r0_a = [b[3] * 10.0 for b in params.bonds]
     bonds_no_h: List[int] = []
     bonds_inc_h: List[int] = []
+    adjacency = [set() for _ in range(n)]
     for b_idx, (i, j, _, _) in enumerate(params.bonds):
+        if not (0 <= i < n and 0 <= j < n) or i == j or j in adjacency[i]:
+            raise ValueError("AMBER export needs distinct valid bonds")
+        adjacency[i].add(j)
+        adjacency[j].add(i)
         triple = [i * 3, j * 3, b_idx + 1]
-        if params.elements[i] == "H" or params.elements[j] == "H":
+        if elements[i] == "H" or elements[j] == "H":
             bonds_inc_h.extend(triple)
         else:
             bonds_no_h.extend(triple)
+
+    angles_no_h: List[int] = []
+    angles_inc_h: List[int] = []
+    for index, (i, j, k, _, _) in enumerate(params.angles):
+        if not 0 <= j < n or i == k or not {i, k}.issubset(adjacency[j]):
+            raise ValueError("AMBER angle atoms must follow connected bonds")
+        target = angles_inc_h if "H" in (elements[i], elements[j], elements[k]) else angles_no_h
+        target.extend([i * 3, j * 3, k * 3, index + 1])
+
+    excluded_counts = []
+    excluded = []
+    for i, neighbors in enumerate(adjacency):
+        forward = {j for j in neighbors if j > i}
+        for neighbor in neighbors:
+            forward.update(j for j in adjacency[neighbor] if j > i)
+        atom_exclusions = [j + 1 for j in sorted(forward)] or [0]
+        excluded.extend(atom_exclusions)
+        excluded_counts.append(len(atom_exclusions))
 
     pointers = [0] * 31
     pointers[0] = n  # NATOM
     pointers[1] = ntypes  # NTYPES
     pointers[2] = len(bonds_inc_h) // 3  # NBONH
     pointers[3] = len(bonds_no_h) // 3  # MBONA
+    pointers[4] = len(angles_inc_h) // 4  # NTHETH
+    pointers[5] = len(angles_no_h) // 4  # MTHETA
+    pointers[10] = len(excluded)  # NEXT
     pointers[11] = len(res_labels)  # NRES
-    pointers[15] = max(1, len(params.bonds))  # NUMBND
-    pointers[27] = 1 if params.box_nm is not None else 0  # IFBOX
+    pointers[12] = pointers[3]  # NBONA
+    pointers[13] = pointers[5]  # NTHETA
+    pointers[15] = len(params.bonds)  # NUMBND
+    pointers[16] = len(params.angles)  # NUMANG
+    pointers[18] = ntypes  # NATYP
+    pointers[27] = int(box_a is not None)  # IFBOX
+    pointers[28] = max(b - a for a, b in zip(res_ptrs, res_ptrs[1:] + [n + 1]))  # NMXRS
 
     prm: List[str] = [
         "%VERSION  VERSION_STAMP = V0001.000  DATE = 11/21/26  00:00:00",
@@ -432,12 +494,18 @@ def export_amber_prmtop_inpcrd(
         "%FLAG CHARGE",
         "%FORMAT(5E16.8)",
         *_fmt_floats(amber_q, 5),
+        "%FLAG ATOMIC_NUMBER",
+        "%FORMAT(10I8)",
+        *_fmt_ints(atomic_numbers),
         "%FLAG MASS",
         "%FORMAT(5E16.8)",
         *_fmt_floats(params.masses_amu, 5),
         "%FLAG ATOM_TYPE_INDEX",
         "%FORMAT(10I8)",
         *_fmt_ints(type_index, 10, 8),
+        "%FLAG NUMBER_EXCLUDED_ATOMS",
+        "%FORMAT(10I8)",
+        *_fmt_ints(excluded_counts),
         "%FLAG NONBONDED_PARM_INDEX",
         "%FORMAT(10I8)",
         *_fmt_ints(nb_idx, 10, 8),
@@ -449,16 +517,58 @@ def export_amber_prmtop_inpcrd(
         *_fmt_ints(res_ptrs, 10, 8),
         "%FLAG BOND_FORCE_CONSTANT",
         "%FORMAT(5E16.8)",
-        *_fmt_floats(bond_k_kcal or [0.0], 5),
+        *_fmt_floats(bond_k_kcal),
         "%FLAG BOND_EQUIL_VALUE",
         "%FORMAT(5E16.8)",
-        *_fmt_floats(bond_r0_a or [0.0], 5),
+        *_fmt_floats(bond_r0_a),
+        "%FLAG ANGLE_FORCE_CONSTANT",
+        "%FORMAT(5E16.8)",
+        *_fmt_floats([term[3] * kj_to_kcal * 0.5 for term in params.angles]),
+        "%FLAG ANGLE_EQUIL_VALUE",
+        "%FORMAT(5E16.8)",
+        *_fmt_floats([term[4] for term in params.angles]),
+        "%FLAG DIHEDRAL_FORCE_CONSTANT",
+        "%FORMAT(5E16.8)",
+        "",
+        "%FLAG DIHEDRAL_PERIODICITY",
+        "%FORMAT(5E16.8)",
+        "",
+        "%FLAG DIHEDRAL_PHASE",
+        "%FORMAT(5E16.8)",
+        "",
+        "%FLAG SOLTY",
+        "%FORMAT(5E16.8)",
+        *_fmt_floats([0.0] * ntypes),
         "%FLAG BONDS_INC_HYDROGEN",
         "%FORMAT(10I8)",
         *(_fmt_ints(bonds_inc_h, 10, 8) if bonds_inc_h else [""]),
         "%FLAG BONDS_WITHOUT_HYDROGEN",
         "%FORMAT(10I8)",
         *(_fmt_ints(bonds_no_h, 10, 8) if bonds_no_h else [""]),
+        "%FLAG ANGLES_INC_HYDROGEN",
+        "%FORMAT(10I8)",
+        *_fmt_ints(angles_inc_h),
+        "%FLAG ANGLES_WITHOUT_HYDROGEN",
+        "%FORMAT(10I8)",
+        *_fmt_ints(angles_no_h),
+        "%FLAG DIHEDRALS_INC_HYDROGEN",
+        "%FORMAT(10I8)",
+        "",
+        "%FLAG DIHEDRALS_WITHOUT_HYDROGEN",
+        "%FORMAT(10I8)",
+        "",
+        "%FLAG EXCLUDED_ATOMS_LIST",
+        "%FORMAT(10I8)",
+        *_fmt_ints(excluded),
+        "%FLAG HBOND_ACOEF",
+        "%FORMAT(5E16.8)",
+        "",
+        "%FLAG HBOND_BCOEF",
+        "%FORMAT(5E16.8)",
+        "",
+        "%FLAG HBCUT",
+        "%FORMAT(5E16.8)",
+        "",
         "%FLAG LENNARD_JONES_ACOEF",
         "%FORMAT(5E16.8)",
         *_fmt_floats(acoef, 5),
@@ -468,7 +578,49 @@ def export_amber_prmtop_inpcrd(
         "%FLAG AMBER_ATOM_TYPE",
         "%FORMAT(20a4)",
         *_fmt_strings(params.elements, 20, 4),
+        "%FLAG TREE_CHAIN_CLASSIFICATION",
+        "%FORMAT(20a4)",
+        *_fmt_strings(["M"] * n),
+        "%FLAG JOIN_ARRAY",
+        "%FORMAT(10I8)",
+        *_fmt_ints([0] * n),
+        "%FLAG IROTAT",
+        "%FORMAT(10I8)",
+        *_fmt_ints([0] * n),
     ]
+
+    if box_a is not None:
+        molecule_sizes = []
+        seen = set()
+        for first in range(n):
+            if first in seen:
+                continue
+            seen.add(first)
+            pending = [first]
+            size = 0
+            last = first
+            while pending:
+                atom = pending.pop()
+                size += 1
+                last = max(last, atom)
+                for neighbor in adjacency[atom] - seen:
+                    seen.add(neighbor)
+                    pending.append(neighbor)
+            if last - first + 1 != size:
+                raise ValueError("Periodic AMBER export requires consecutive atoms within each molecule")
+            molecule_sizes.append(size)
+        prm.extend([
+            "%FLAG SOLVENT_POINTERS",
+            "%FORMAT(3I8)",
+            # No separate solvent grouping in OpenParameterSet.
+            *_fmt_ints([len(res_labels), len(molecule_sizes), len(molecule_sizes) + 1], 3),
+            "%FLAG ATOMS_PER_MOLECULE",
+            "%FORMAT(10I8)",
+            *_fmt_ints(molecule_sizes),
+            "%FLAG BOX_DIMENSIONS",
+            "%FORMAT(5E16.8)",
+            *_fmt_floats([90.0, *box_a]),
+        ])
 
     # Build .inpcrd (Angstrom)
     pos_a = params.positions_nm * 10.0
@@ -476,9 +628,8 @@ def export_amber_prmtop_inpcrd(
     flat = pos_a.reshape(-1)
     for k in range(0, len(flat), 6):
         crd.append("".join(f"{float(v):12.7f}" for v in flat[k : k + 6]))
-    if params.box_nm is not None:
-        H = np.asarray(params.box_nm, dtype=np.float64) * 10.0
-        la, lb, lc = (float(np.linalg.norm(H[0])), float(np.linalg.norm(H[1])), float(np.linalg.norm(H[2])))
+    if box_a is not None:
+        la, lb, lc = box_a
         crd.append(f"{la:12.7f}{lb:12.7f}{lc:12.7f}{90.0:12.7f}{90.0:12.7f}{90.0:12.7f}")
 
     return "\n".join(prm) + "\n", "\n".join(crd) + "\n"

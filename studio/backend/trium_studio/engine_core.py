@@ -14,10 +14,14 @@ import math
 import threading
 import time
 from collections import OrderedDict
+from copy import copy
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .authored_amber import AuthoredAmberModel
 
 from biology_mm import (
     AtomicSystem,
@@ -30,6 +34,7 @@ from biology_mm import (
     gpu_msm_stencil27,
     probe_hardware,
 )
+from biology_mm.enhanced_sampling import SteeredMDBias, WellTemperedMetadynamics
 from biology_mm.native import _as_box_matrices, _encode_pair_keys, get_bridge
 
 from .multiscale import (
@@ -39,6 +44,7 @@ from .multiscale import (
     assign_multiscale_zones,
     softcore_relax_clashes,
 )
+from ._periodic_pairs import periodic_pair_batches
 from .protocol import (
     pack_dirty_tile_delta,
     pack_frame_full,
@@ -344,6 +350,8 @@ class StepSnapshot:
     potential_energy: float
     kinetic_energy: float
     scalars: Dict[str, np.ndarray]
+    thermostat_rng_state: Optional[Dict[str, Any]] = None
+    thermostat_parameters: Optional[Tuple[float, float, float]] = None
 
 
 _HALF_SHELL_OFFSETS: Tuple[Tuple[int, int, int], ...] = (
@@ -410,6 +418,28 @@ def _build_spatial_gpu_verlet_plan(
         H_mat = H_arr
     else:
         raise ValueError(f"Unsupported box shape {H_arr.shape}")
+
+    if (
+        n > 4096
+        and np.array_equal(H_mat, np.diag(np.diag(H_mat)))
+        and ((alpha_dsf > 0.0 and coulomb_prefactor != 0.0) or charges is None or not np.any(charges))
+    ):
+        return GPUVerletPlan(
+            positions=pos,
+            sigma=sigma,
+            epsilon=epsilon,
+            charges=charges,
+            box=H_mat,
+            exclusions=exclusions,
+            rcut=rcut,
+            skin=skin,
+            alpha_dsf=alpha_dsf,
+            coulomb_prefactor=coulomb_prefactor,
+            use_lfs=use_lfs,
+            include_self=include_self,
+            backend=backend,
+            spatial=True,
+        )
 
     Hinv = np.linalg.inv(H_mat)
     # Perpendicular slab thickness between crystal planes along each axis
@@ -735,9 +765,23 @@ class SimulationSession:
         pore_radius_nm: float = 0.45,
         max_atoms_cap: Optional[int] = None,
         structure_metadata: Optional[Dict[str, Any]] = None,
+        authored_model: Optional["AuthoredAmberModel"] = None,
+        seed: int = 202611,
     ) -> None:
         self.system = system.copy()
         self.mode = mode
+        self.authored_model = authored_model
+        if (mode == "authored_amber") != (authored_model is not None):
+            raise ValueError("Authored AMBER mode requires an authored model")
+        if authored_model is not None:
+            if not math.isfinite(dt) or dt <= 0 or not math.isfinite(temperature) or temperature < 0:
+                raise ValueError("Authored AMBER requires a positive timestep and nonnegative temperature")
+            if self.system.units != "md" or self.system.n_atoms != authored_model.n_atoms:
+                raise ValueError("Authored AMBER topology and coordinate dimensions must match in MD units")
+            if max_atoms_cap is not None or custom_expr is not None or efield_z or strain_rate:
+                raise ValueError("Authored AMBER sessions use fixed topology, cell, and force parameters")
+            self.system.positions[:] = authored_model.positions_nm
+            self.system.masses[:] = authored_model.masses_dalton
         self.structure_metadata: Optional[Dict[str, Any]] = dict(structure_metadata) if structure_metadata else None
         self.dt = float(dt)
         self.temperature = float(temperature)
@@ -752,7 +796,8 @@ class SimulationSession:
         self.efield_z = float(efield_z)
         self.strain_rate = float(strain_rate)
         self.pore_radius_nm = float(pore_radius_nm)
-        self._rng = np.random.default_rng(202611)
+        self.seed = int(seed)
+        self._rng = np.random.default_rng(self.seed)
         self._lock = threading.RLock()
 
         n = self.system.n_atoms
@@ -808,6 +853,8 @@ class SimulationSession:
 
         lx, ly, lz = self.system.box_lengths
         self.box_H = np.diag([lx, ly, lz]).astype(np.float64)
+        if authored_model is not None and authored_model.box_nm is not None:
+            self.box_H[:] = authored_model.box_nm
         self.bonds = [(int(i), int(j)) for i, j in self.system.bonds]
         if not self.bonds and 1 < self.n_real <= 8000 and self.mode == "metal_verlet" and self.system.units == "md":
             try:
@@ -916,10 +963,17 @@ class SimulationSession:
             self._dihedral_phi0 = np.zeros(0, dtype=np.float64)
             self._exclusion_pairs = []
 
-        # Initialize Boltzmann momenta for real atoms with zero net COM drift
-        v_scale = np.sqrt(self.k_b * max(1e-6, self.temperature) / self.masses[:n])[:, None]
-        vel0 = self._rng.normal(0.0, 1.0, size=(n, 3)) * v_scale
-        vel0 -= np.mean(vel0, axis=0, keepdims=True)
+        # Retain restart velocities when supplied, otherwise draw seeded thermal momenta.
+        if authored_model is not None and authored_model.velocities_nm_ps is not None:
+            vel0 = authored_model.velocities_nm_ps
+        else:
+            initial_temperature = self.temperature if authored_model is not None else max(1e-6, self.temperature)
+            v_scale = np.sqrt(self.k_b * initial_temperature / self.masses[:n])[:, None]
+            vel0 = self._rng.normal(0.0, 1.0, size=(n, 3)) * v_scale
+            if authored_model is None:
+                vel0 -= np.mean(vel0, axis=0, keepdims=True)
+            else:
+                vel0 -= (self.masses[:n] @ vel0) / np.sum(self.masses[:n])
         self.momenta[:n] = vel0 * self.masses[:n, None]
 
         # Track ternary guest states (-1 water/blocked, 0 empty, +1 adsorbed gas/ion)
@@ -999,12 +1053,208 @@ class SimulationSession:
                     include_self=True,
                     backend="auto",
                 )
-            except RuntimeError:
+            except RuntimeError as exc:
+                if self.n_real > 50_000:
+                    raise RuntimeError("Large sessions require a native Verlet neighbor plan") from exc
                 # Pure-NumPy fallback when native C++/Metal library is absent (e.g. Linux CI sandbox)
                 self._gpu_plan = None
 
+    def insert_molecule(
+        self,
+        *,
+        positions: Sequence[Sequence[float]],
+        masses: Sequence[float],
+        atomic_numbers: Sequence[int],
+        sigma: Sequence[float],
+        epsilon: Sequence[float],
+        bonds: Sequence[Tuple[int, int, float]],
+        velocities: Optional[Sequence[Sequence[float]]] = None,
+    ) -> Dict[str, Any]:
+        """Insert neutral LJ sites with explicit harmonic bonds at a step boundary.
+
+        All inputs use the session's units. Bonds are local zero-based index pairs
+        with a rest length, using the session's existing stiffness (12000 in MD
+        units or 500 in reduced units). Omitted velocities are zero. On success
+        the energy jump is reported separately and starts a new scrub history
+        and energy-drift baseline at the current step.
+        """
+        with self._lock:
+            if self.mode != "metal_verlet":
+                raise ValueError("Molecule insertion requires a fixed-topology metal_verlet session")
+            if (
+                self._multiscale_partition is not None
+                or self._smd_pull is not None
+                or getattr(self, "_enhanced_sampling", None) is not None
+                or getattr(self, "_plddt_restraint_k", None) is not None
+            ):
+                raise ValueError("Molecule insertion is unavailable with multiscale zones or active restraints")
+
+            old_n = self.n_real
+            if not self.active_mask[:old_n].all() or self.active_mask[old_n:].any():
+                raise ValueError("Molecule insertion requires contiguous fixed-topology particles")
+            box_lengths = np.diag(self.box_H)
+            if (
+                not np.isfinite(box_lengths).all()
+                or np.any(box_lengths <= 0.0)
+                or not np.array_equal(self.box_H, np.diag(box_lengths))
+            ):
+                raise ValueError("Molecule insertion requires a positive orthorhombic box")
+
+            q = np.asarray(positions, dtype=np.float64)
+            if q.ndim != 2 or q.shape[1:] != (3,) or q.shape[0] < 1 or not np.isfinite(q).all():
+                raise ValueError("positions must have shape (N, 3) with N >= 1 and finite entries")
+            n_guest = q.shape[0]
+            q = q % box_lengths
+
+            def site_values(values: Sequence[float], name: str) -> np.ndarray:
+                array = np.asarray(values, dtype=np.float64)
+                if array.shape != (n_guest,) or not np.isfinite(array).all():
+                    raise ValueError(f"{name} must have one finite entry per site")
+                return array
+
+            m = site_values(masses, "masses")
+            s = site_values(sigma, "sigma")
+            e = site_values(epsilon, "epsilon")
+            if np.any(m <= 0.0) or np.any(s <= 0.0) or np.any(e < 0.0):
+                raise ValueError("masses and sigma must be positive and epsilon must be nonnegative")
+            v = np.zeros_like(q) if velocities is None else np.asarray(velocities, dtype=np.float64)
+            if v.shape != q.shape or not np.isfinite(v).all():
+                raise ValueError("velocities must have shape (N, 3) and finite entries")
+            with np.errstate(over="ignore"):
+                p = m[:, None] * v
+            if not np.isfinite(p).all():
+                raise ValueError("Masses and velocities must yield finite momenta")
+            z = site_values(atomic_numbers, "atomic_numbers")
+            element_names = {number: name for name, number in ELEMENT_Z.items() if name != "X"}
+            if any(number not in element_names for number in z):
+                raise ValueError("atomic_numbers must be supported integer element numbers")
+            guest_names = [element_names[int(number)] for number in z]
+
+            local_bonds = np.asarray(bonds, dtype=np.float64)
+            if local_bonds.shape == (0,):
+                local_bonds = local_bonds.reshape(0, 3)
+            if local_bonds.ndim != 2 or local_bonds.shape[1] != 3 or not np.isfinite(local_bonds).all():
+                raise ValueError("bonds must contain finite triples (local site, local site, rest length)")
+            indices = local_bonds[:, :2]
+            if (
+                np.any(indices < 0)
+                or np.any(indices >= n_guest)
+                or np.any(indices != np.floor(indices))
+                or np.any(indices[:, 0] == indices[:, 1])
+                or np.any(local_bonds[:, 2] <= 0.0)
+            ):
+                raise ValueError("Bond indices must be distinct local sites and rest lengths must be positive")
+            adjacency: List[List[int]] = [[] for _ in range(n_guest)]
+            added_bonds: List[Tuple[int, int]] = []
+            for i, j in indices.astype(np.intp):
+                adjacency[i].append(j)
+                adjacency[j].append(i)
+                added_bonds.append((old_n + int(min(i, j)), old_n + int(max(i, j))))
+            if len(set(added_bonds)) != len(added_bonds):
+                raise ValueError("Duplicate bonds are not allowed")
+            visited = {0}
+            pending = [0]
+            while pending:
+                for neighbor in adjacency[pending.pop()]:
+                    if neighbor not in visited:
+                        visited.add(neighbor)
+                        pending.append(neighbor)
+            if len(visited) != n_guest:
+                raise ValueError("Molecule sites must form one connected component")
+
+            new_n = old_n + n_guest
+            active_q = np.concatenate((self.positions[:old_n], q))
+            for index in range(old_n, new_n):
+                dr = active_q[index] - active_q[:index]
+                dr -= box_lengths * np.rint(dr / box_lengths)
+                if np.any(np.einsum("ij,ij->i", dr, dr) <= 1e-12):
+                    raise ValueError("Molecule insertion contains overlapping sites in the periodic box")
+
+            previous_plan = self._gpu_plan
+            candidate = copy(self)
+            candidate._gpu_plan = None
+            candidate.n_real = new_n
+            candidate.capacity = max(new_n, self.capacity)
+            candidate.names = self.names[:old_n] + guest_names + self.names[new_n:]
+            updated_arrays = {
+                "positions": q, "momenta": p, "forces": np.zeros_like(q), "masses": m,
+                "charges": 0.0, "sigma": s, "epsilon": e, "active_mask": True,
+                "atomic_numbers": z,
+                "radii_ang": [ELEMENT_RADII_ANG.get(int(number), 1.5) for number in z],
+                "ternary_states": 0.0, "bond_orders_per_atom": 1.0, "atomic_stress": 0.0,
+                "multiscale_zones": 0,
+            }
+            for name, guest_values in updated_arrays.items():
+                old = getattr(self, name)
+                new = np.empty((candidate.capacity, *old.shape[1:]), dtype=old.dtype)
+                new[:self.capacity] = old
+                new[old_n:new_n] = guest_values
+                setattr(candidate, name, new)
+
+            candidate.bonds = self.bonds + added_bonds
+            candidate.bond_orders = np.concatenate((self.bond_orders, np.ones(len(added_bonds), dtype=np.float32)))
+            candidate._bond_pairs = np.asarray(candidate.bonds, dtype=np.int32).reshape(-1, 2)
+            candidate._bond_r0 = np.concatenate((self._bond_r0, local_bonds[:, 2]))
+            candidate._exclusion_pairs = sorted(set(self._exclusion_pairs).union(added_bonds))
+            candidate.system = AtomicSystem(
+                positions=active_q,
+                masses=candidate.masses[:new_n].copy(),
+                charges=candidate.charges[:new_n].copy(),
+                box_lengths=tuple(float(length) for length in box_lengths),
+                names=candidate.names[:new_n],
+                bonds=list(candidate.bonds),
+                angles=list(self.system.angles),
+                potentials=list(self.system.potentials),
+                units=self.system.units,
+            )
+            candidate.tile_ids = compute_morton_tiles(active_q, candidate.box_H, tile_size=32)
+            if candidate.capacity > new_n:
+                padding = np.full(
+                    candidate.capacity - new_n, int(np.max(candidate.tile_ids)) + 1, dtype=np.uint32
+                )
+                candidate.tile_ids = np.concatenate((candidate.tile_ids, padding))
+            candidate._dirty_tracker = DirtyTileTracker(candidate.capacity, candidate.tile_ids, threshold_ang=0.05)
+            candidate._last_dirty_ratio = 1.0
+            candidate._last_dirty_tiles = 0
+            candidate._history = OrderedDict()
+            candidate._history_ram_bytes = 0
+
+            try:
+                if previous_plan is not None or old_n < 2:
+                    candidate._init_backend_resources()
+                if previous_plan is not None and candidate._gpu_plan is None:
+                    raise RuntimeError("Could not rebuild the current native neighbor plan")
+                with np.errstate(over="ignore", invalid="ignore"):
+                    candidate._evaluate_state()
+                total_energy = candidate.potential_energy + candidate.kinetic_energy
+                energy_jump = float(total_energy - (self.potential_energy + self.kinetic_energy))
+                if (
+                    not math.isfinite(total_energy)
+                    or not math.isfinite(energy_jump)
+                    or not np.isfinite(candidate.forces[:new_n]).all()
+                    or not np.isfinite(candidate.virial).all()
+                ):
+                    raise ValueError("Molecule insertion produced a nonfinite energy, force, or virial")
+                candidate._initial_total_energy = float(total_energy)
+                candidate._record_history()
+                result = {
+                    "inserted_atom_indices": list(range(old_n, new_n)),
+                    "energy_jump": energy_jump,
+                    "metrics": candidate.get_metrics(),
+                }
+            except BaseException:
+                candidate.close()
+                raise
+
+            self.__dict__.update(candidate.__dict__)
+            if previous_plan is not None:
+                previous_plan.close()
+            return result
+
     def close(self) -> None:
         with self._lock:
+            if self.authored_model is not None:
+                self.authored_model.close()
             if self._gpu_plan is not None:
                 self._gpu_plan.close()
                 self._gpu_plan = None
@@ -1115,111 +1365,55 @@ class SimulationSession:
         F = np.zeros((n, 3), dtype=np.float64)
         vir = np.zeros((3, 3), dtype=np.float64)
         self.atomic_stress[:n] = 0.0
-
         if n < 2:
             return 0.0, F, vir
 
-        if n <= 1500:
-            tri_i, tri_j = np.triu_indices(n, k=1)
-            if self._bond_pairs.shape[0] > 0:
-                bond_keys = set(self._bond_pairs[:, 0] * n + self._bond_pairs[:, 1])
-                pair_keys = tri_i * n + tri_j
-                non_bonded = np.array([k not in bond_keys for k in pair_keys], dtype=bool)
-                ii = tri_i[non_bonded]
-                jj = tri_j[non_bonded]
+        H = self.box_H
+        Hinv = np.linalg.inv(H)
+        diagonal = np.diag(H)
+        orthorhombic = np.array_equal(H, np.diag(diagonal))
+        inverse_lengths = np.diag(Hinv)
+        cutoff_sq = self.rcut ** 2
+        # Covalent pairs are handled by the separate bonded terms.
+        bonds = np.sort(self._bond_pairs.astype(np.int64), axis=1)
+        bond_keys = np.unique(bonds[:, 0] * n + bonds[:, 1])
+
+        u = 0.0
+        has_pairs = False
+        for ii, jj in periodic_pair_batches(q, Hinv, self.rcut):
+            d_ij = q[ii] - q[jj]
+            if orthorhombic:
+                d_ij -= np.rint(d_ij * inverse_lengths) * diagonal
             else:
-                ii = tri_i
-                jj = tri_j
-            d_ij, r = self._mic_vectors(ii, jj, q)
-            within_rc = r <= self.rcut
-            ii = ii[within_rc]
-            jj = jj[within_rc]
-            d_ij = d_ij[within_rc]
-            r = r[within_rc]
-        else:
-            # Spatial linked-cell neighbor search for high-scale N > 1500
-            H = self.box_H
-            Hinv = np.linalg.inv(H)
-            frac = q @ Hinv.T
-            frac -= np.floor(frac)
-            d_perp = 1.0 / np.maximum(np.linalg.norm(Hinv, axis=1), 1e-12)
-            rc = float(self.rcut)
-            nx = max(1, min(24, int(d_perp[0] / rc)))
-            ny = max(1, min(24, int(d_perp[1] / rc)))
-            nz = max(1, min(24, int(d_perp[2] / rc)))
-            cx = np.clip((frac[:, 0] * nx).astype(np.int32), 0, nx - 1)
-            cy = np.clip((frac[:, 1] * ny).astype(np.int32), 0, ny - 1)
-            cz = np.clip((frac[:, 2] * nz).astype(np.int32), 0, nz - 1)
-            cell_id = cx + nx * (cy + ny * cz)
-            n_cells = nx * ny * nz
+                frac = d_ij @ Hinv.T
+                frac -= np.rint(frac)
+                d_ij = frac @ H.T
+            r_sq = np.einsum("ij,ij->i", d_ij, d_ij)
+            keep = r_sq <= cutoff_sq
+            ii, jj, d_ij, r_sq = ii[keep], jj[keep], d_ij[keep], r_sq[keep]
+            if bond_keys.size:
+                keys = np.minimum(ii, jj) * n + np.maximum(ii, jj)
+                indices = np.searchsorted(bond_keys, keys)
+                keep = bond_keys[np.minimum(indices, bond_keys.size - 1)] != keys
+                ii, jj, d_ij, r_sq = ii[keep], jj[keep], d_ij[keep], r_sq[keep]
+            if not ii.size:
+                continue
 
-            cell_atoms = [[] for _ in range(n_cells)]
-            for idx, c in enumerate(cell_id):
-                cell_atoms[c].append(idx)
+            has_pairs = True
+            r_safe = np.maximum(np.sqrt(r_sq), 1e-9)
+            u_pair, du_pair = self._custom_spline.eval_array(r_safe)
+            f_ij = d_ij * (-du_pair / r_safe)[:, None]
+            np.add.at(F, ii, f_ij)
+            np.add.at(F, jj, -f_ij)
+            p_stress = 0.5 * np.einsum("ij,ij->i", d_ij, f_ij)
+            np.add.at(self.atomic_stress, ii, p_stress)
+            np.add.at(self.atomic_stress, jj, p_stress)
+            vir += d_ij.T @ f_ij
+            u += float(np.sum(u_pair))
 
-            offsets = [
-                (0, 0, 0), (1, 0, 0), (-1, 1, 0), (0, 1, 0), (1, 1, 0),
-                (-1, -1, 1), (0, -1, 1), (1, -1, 1),
-                (-1, 0, 1), (0, 0, 1), (1, 0, 1),
-                (-1, 1, 1), (0, 1, 1), (1, 1, 1)
-            ]
-            cand_i = []
-            cand_j = []
-            for ix in range(nx):
-                for iy in range(ny):
-                    for iz in range(nz):
-                        c0 = ix + nx * (iy + ny * iz)
-                        atoms0 = cell_atoms[c0]
-                        if not atoms0:
-                            continue
-                        for dx, dy, dz in offsets:
-                            jx = (ix + dx) % nx
-                            jy = (iy + dy) % ny
-                            jz = (iz + dz) % nz
-                            c1 = jx + nx * (jy + ny * jz)
-                            atoms1 = cell_atoms[c1]
-                            if not atoms1:
-                                continue
-                            if c0 == c1:
-                                for a_idx in range(len(atoms0)):
-                                    for b_idx in range(a_idx + 1, len(atoms0)):
-                                        cand_i.append(atoms0[a_idx])
-                                        cand_j.append(atoms0[b_idx])
-                            elif c0 < c1 or (dx, dy, dz) != (0, 0, 0):
-                                for a in atoms0:
-                                    for b in atoms1:
-                                        cand_i.append(a)
-                                        cand_j.append(b)
-            if cand_i:
-                ii = np.asarray(cand_i, dtype=np.int32)
-                jj = np.asarray(cand_j, dtype=np.int32)
-                d_ij, r = self._mic_vectors(ii, jj, q)
-                within_rc = r <= self.rcut
-                ii = ii[within_rc]
-                jj = jj[within_rc]
-                d_ij = d_ij[within_rc]
-                r = r[within_rc]
-            else:
-                ii = np.empty(0, dtype=np.int32)
-                jj = np.empty(0, dtype=np.int32)
-                d_ij = np.empty((0, 3), dtype=np.float64)
-                r = np.empty(0, dtype=np.float64)
-
-        if ii.size == 0:
-            return 0.0, F, vir
-
-        r_safe = np.maximum(r, 1e-9)
-        u_pair, du_pair = self._custom_spline.eval_array(r_safe)
-        coeff = -du_pair / r_safe
-        f_ij = d_ij * coeff[:, None]
-        np.add.at(F, ii, f_ij)
-        np.add.at(F, jj, -f_ij)
-        p_stress = np.sum(d_ij * f_ij, axis=1)
-        np.add.at(self.atomic_stress, ii, 0.5 * p_stress)
-        np.add.at(self.atomic_stress, jj, 0.5 * p_stress)
-        vir = d_ij.T @ f_ij
-        self.bond_orders_per_atom[:n] = 1.0
-        return float(np.sum(u_pair)), F, vir
+        if has_pairs:
+            self.bond_orders_per_atom[:n] = 1.0
+        return u, F, vir
 
     def _evaluate_nanopore_gcmc_nemd(self, q: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray]:
         """
@@ -1344,10 +1538,28 @@ class SimulationSession:
         vir = d_ij.T @ f_ij
         return float(np.sum(u_pair)), f, vir
 
-    def _evaluate_state(self) -> None:
-        if self.mode == "metal_verlet":
+    def _evaluate_state(self, *, connected_bias=None) -> None:
+        enh_suite = getattr(self, "_enhanced_sampling", None)
+        use_connected_bias = getattr(self, "_enhanced_sampling_topology", False)
+        if use_connected_bias and connected_bias is None:
+            bias_e, bias_f, _ = enh_suite.evaluate(
+                self.positions[: self.n_real], box_nm=self.box_H.T,
+                step=int(self.step_count), time_ps=float(self.sim_time_ps),
+                validate_geometry=True,
+            )
+            connected_bias = (bias_e, bias_f)
+        if self.authored_model is not None:
+            box = self.box_H if self.authored_model.periodic else None
+            self.potential_energy, forces = self.authored_model.evaluate(self.positions[: self.n_real], box)
+            self.forces[: self.n_real] = forces
+        elif self.mode == "metal_verlet":
             if self._gpu_plan is not None:
-                u, f, vir = self._gpu_plan.eval(positions=self.positions[: self.n_real], box=self.box_H, compute_virial=True)
+                u, f, cell_gradient = self._gpu_plan.eval(
+                    positions=self.positions[: self.n_real], box=self.box_H, compute_virial=True,
+                )
+                # Native returns G_ab = dU/dH_ab at fixed fractional coordinates.
+                # Studio's bonded and NumPy paths use W_ab = sum_i r_ia F_ib.
+                vir = -self.box_H @ cell_gradient.T
             else:
                 u, f, vir = self._evaluate_numpy_nonbonded(self.positions[: self.n_real])
             # Include harmonic covalent bonds + electric field if system carries explicit bonds/charges
@@ -1568,13 +1780,15 @@ class SimulationSession:
                 if len(self._smd_history) > 200:
                     self._smd_history = self._smd_history[-200:]
 
-        enh_suite = getattr(self, "_enhanced_sampling", None)
-        if enh_suite is not None and self.n_real > 0:
+        if connected_bias is not None:
+            bias_e, bias_f = connected_bias
+            self.potential_energy += bias_e
+            self.forces[: self.n_real] += bias_f
+        elif enh_suite is not None and self.n_real > 0:
             try:
-                box_diag = np.diag(self.box_H).astype(np.float64)
                 bias_e, bias_f, _ = enh_suite.evaluate(
                     self.positions[: self.n_real],
-                    box_nm=box_diag,
+                    box_nm=self.box_H.T,
                     step=int(self.step_count),
                     time_ps=float(self.sim_time_ps),
                     record=False,
@@ -1598,6 +1812,35 @@ class SimulationSession:
         m_act = self.masses[act]
         self.kinetic_energy = 0.5 * float(np.sum(np.sum(p_act * p_act, axis=1) / m_act))
 
+    def minimize_authored(self, tolerance_kj_mol_nm: float, max_iterations: int) -> Dict[str, Any]:
+        """Relax authored coordinates in the fixed cell and reset the drift baseline."""
+        with self._lock:
+            model = self.authored_model
+            if model is None:
+                raise ValueError("Exact minimization requires an authored AMBER session")
+            q = self.positions[: self.n_real]
+            box = self.box_H if model.periodic else None
+            initial_energy = self.potential_energy
+            positions, energy, forces = model.minimize(
+                q, box, tolerance_kj_mol_nm=tolerance_kj_mol_nm, max_iterations=max_iterations,
+            )
+            rms_force = float(np.sqrt(np.mean(np.square(forces))))
+            q[:] = positions
+            self.forces[: self.n_real] = forces
+            self.potential_energy = energy
+            self._initial_total_energy = float(energy + self.kinetic_energy)
+            self._dirty_tracker.reset()
+            self._history.clear()
+            self._history_ram_bytes = 0
+            self._record_history()
+            return {
+                "energy_before": initial_energy,
+                "energy_after": energy,
+                "rms_force_after": rms_force,
+                "converged": rms_force <= tolerance_kj_mol_nm,
+                "metrics": self.get_metrics(),
+            }
+
     def minimize(self, max_iters: int = 300, max_disp: float = 0.02, f_tol: float = 1.0e3) -> Dict[str, Any]:
         """Adaptive steepest-descent relaxation (removes steric clashes in imported structures).
 
@@ -1605,6 +1848,8 @@ class SimulationSession:
         per-step displacement safety clamp so downstream MD cannot explode.
         """
         with self._lock:
+            if self.authored_model is not None:
+                return self.minimize_authored(tolerance_kj_mol_nm=10.0, max_iterations=max_iters)
             n = self.n_real
             self._evaluate_state()
             u_prev = self.potential_energy
@@ -1618,7 +1863,7 @@ class SimulationSession:
                     break
                 old_pos = self.positions[:n].copy()
                 cand_pos = old_pos + f * (step_len / fmax)
-                if self.box_H is not None and abs(float(np.linalg.det(self.box_H))) > 1e-12:
+                if self.authored_model is None and abs(float(np.linalg.det(self.box_H))) > 1e-12:
                     _diag = np.diag(self.box_H)
                     if np.all(_diag > 0):
                         cand_pos = np.mod(cand_pos, _diag[None, :])
@@ -1637,7 +1882,8 @@ class SimulationSession:
             vel0 = self._rng.normal(0.0, 1.0, size=(n, 3)) * v_scale
             vel0 -= np.mean(vel0, axis=0, keepdims=True)
             self.momenta[:n] = vel0 * self.masses[:n, None]
-            self.max_step_disp = 0.02
+            if self.authored_model is None:
+                self.max_step_disp = 0.02
             self._evaluate_state()
             self._initial_total_energy = float(self.potential_energy + self.kinetic_energy)
             self._dirty_tracker.reset()
@@ -1657,7 +1903,11 @@ class SimulationSession:
             t0 = time.perf_counter()
             n_steps = max(1, int(n_steps))
             half_dt = 0.5 * self.dt
-            use_thermo = (self.mode != "custom_spline") if apply_thermostat is None else apply_thermostat
+            if apply_thermostat is None:
+                use_thermo = self.mode != "custom_spline" and (self.authored_model is None or self.temperature > 0.0)
+            else:
+                use_thermo = apply_thermostat
+            authored_baoab = self.authored_model is not None and use_thermo and self.gamma > 0.0
             gcmc_ins_slots: List[int] = []
             gcmc_del_slots: List[int] = []
 
@@ -1666,11 +1916,17 @@ class SimulationSession:
                 self.mode == "metal_verlet"
                 and self._gpu_plan is not None
                 and self._gpu_plan.using_gpu
+                and not self._gpu_plan.uses_spatial_tiles
                 and n_steps >= 10
                 and not self.bonds
                 and abs(self.strain_rate) == 0.0
+                and self.efield_z == 0.0
+                and self.max_step_disp is None
+                and self.n_real == self.capacity
                 and self._smd_pull is None
                 and self._multiscale_partition is None
+                and getattr(self, "_enhanced_sampling", None) is None
+                and getattr(self, "_plddt_restraint_k", None) is None
             ):
                 res = self._gpu_plan.run_batched_steps(
                     positions=self.positions[: self.n_real],
@@ -1682,9 +1938,9 @@ class SimulationSession:
                 )
                 self.positions[: self.n_real] = np.asarray(res["positions"], dtype=np.float64)
                 self.momenta[: self.n_real] = np.asarray(res["momenta"], dtype=np.float64)
-                self.forces[: self.n_real] = np.asarray(res["forces"], dtype=np.float64)
-                self.potential_energy = float(res["potential_energy"])
-                self.kinetic_energy = float(res["kinetic_energy"])
+                # The batch API does not report a cell derivative. Refresh it
+                # from the resulting coordinates before publishing metrics.
+                self._evaluate_state()
                 self.step_count += n_steps
                 self.sim_time_ps += n_steps * self.dt
                 if self.temperature > 0.0 and use_thermo:
@@ -1694,17 +1950,46 @@ class SimulationSession:
                         alpha = math.sqrt(1.0 + 0.1 * (self.temperature / inst_t - 1.0))
                         self.momenta[: self.n_real] *= alpha
                         self.kinetic_energy *= alpha * alpha
+            elif self.authored_model is not None and getattr(self.authored_model, "uses_native_integrator", False):
+                n_r = self.n_real
+                vel_in = self.momenta[:n_r] / np.maximum(self.masses[:n_r, None], 1e-12)
+                pos_out, vel_out, box_out, pe_out, ke_out, frc_out = self.authored_model.step_native(
+                    self.positions[:n_r],
+                    vel_in,
+                    n_steps,
+                    self.dt,
+                    self.temperature,
+                    gamma_per_ps=max(self.gamma, 0.01),
+                    box_nm=self.box_H if self.authored_model.periodic else None,
+                )
+                self.positions[:n_r] = pos_out
+                self.momenta[:n_r] = vel_out * self.masses[:n_r, None]
+                self.forces[:n_r] = frc_out
+                self.potential_energy = pe_out
+                self.kinetic_energy = ke_out
+                if box_out is not None:
+                    self.box_H[:] = box_out
+                self.step_count += n_steps
+                self.sim_time_ps += n_steps * self.dt
             else:
+                connected_sampling = getattr(self, "_enhanced_sampling_topology", False)
                 for _ in range(n_steps):
                     act = self.active_mask
+                    if connected_sampling:
+                        old_positions = self.positions.copy()
+                        old_momenta = self.momenta.copy()
+                        old_cell = self.box_H.copy()
+                        old_rng_state = self._rng.bit_generator.state
                     if abs(self.strain_rate) > 0.0:
                         scale = 1.0 + self.strain_rate * self.dt
                         self.box_H[2, 2] *= scale
                         self.positions[act, 2] *= scale
 
-                    # Velocity Verlet / BAOAB half-kick -> drift
+                    # Velocity Verlet uses one full drift. Authored BAOAB
+                    # places two half drifts on either side of the OU update.
                     self.momenta[act] += half_dt * self.forces[act]
-                    disp = self.dt * self.momenta[act] / self.masses[act, None]
+                    drift_dt = half_dt if authored_baoab else self.dt
+                    disp = drift_dt * self.momenta[act] / self.masses[act, None]
                     if self.max_step_disp is not None:
                         disp = np.clip(disp, -self.max_step_disp, self.max_step_disp)
                     if self._multiscale_partition is not None:
@@ -1713,19 +1998,22 @@ class SimulationSession:
                             disp[rigid_act] = 0.0
                     self.positions[act] += disp
 
-                    # Weak Langevin O-step when thermostatted
+                    # Ornstein–Uhlenbeck thermostat step.
                     if use_thermo and self.gamma > 0.0:
                         c1 = math.exp(-self.gamma * self.dt)
-                        c2 = math.sqrt(max(0.0, 1.0 - c1 * c1) * self.k_b * self.temperature)
+                        c2 = math.sqrt(-math.expm1(-2.0 * self.gamma * self.dt) * self.k_b * self.temperature)
                         noise = self._rng.normal(0.0, 1.0, size=(int(np.sum(act)), 3))
                         self.momenta[act] = c1 * self.momenta[act] + c2 * np.sqrt(self.masses[act, None]) * noise
+                    if authored_baoab:
+                        self.positions[act] += half_dt * self.momenta[act] / self.masses[act, None]
 
-                    # Periodic wrap in-box cleanly
-                    H = self.box_H
-                    Hinv = np.linalg.inv(H)
-                    frac = self.positions[act] @ Hinv.T
-                    frac -= np.floor(frac)
-                    self.positions[act] = frac @ H.T
+                    # Authored bonded terms use contiguous coordinates across periodic images.
+                    if self.authored_model is None:
+                        H = self.box_H
+                        Hinv = np.linalg.inv(H)
+                        frac = self.positions[act] @ Hinv.T
+                        frac -= np.floor(frac)
+                        self.positions[act] = frac @ H.T
 
                     # GCMC insertion/deletion moves in nanopore_gcmc_nemd mode
                     if self.mode == "nanopore_gcmc_nemd" and (self.step_count % 5 == 0):
@@ -1733,7 +2021,24 @@ class SimulationSession:
                         gcmc_ins_slots.extend(ins_s)
                         gcmc_del_slots.extend(del_s)
 
-                    self._evaluate_state()
+                    if connected_sampling:
+                        try:
+                            bias_e, bias_f, _ = self._enhanced_sampling.evaluate(
+                                self.positions[: self.n_real], box_nm=self.box_H.T,
+                                step=self.step_count + 1, time_ps=self.sim_time_ps + self.dt,
+                                validate_geometry=True,
+                            )
+                        except ValueError:
+                            self.positions[:] = old_positions
+                            self.momenta[:] = old_momenta
+                            self.box_H[:] = old_cell
+                            self._rng.bit_generator.state = old_rng_state
+                            self.kinetic_energy = 0.5 * float(np.sum(old_momenta**2 / self.masses[:, None]))
+                            self._record_history()
+                            raise
+                        self._evaluate_state(connected_bias=(bias_e, bias_f))
+                    else:
+                        self._evaluate_state()
                     act = self.active_mask
                     self.momenta[act] += half_dt * self.forces[act]
                     self.step_count += 1
@@ -1882,6 +2187,8 @@ class SimulationSession:
             potential_energy=self.potential_energy,
             kinetic_energy=self.kinetic_energy,
             scalars=scalars,
+            thermostat_rng_state=self._rng.bit_generator.state if self.authored_model is not None else None,
+            thermostat_parameters=(self.dt, self.gamma, self.temperature) if self.authored_model is not None else None,
         )
         snap_bytes = self._snapshot_nbytes(snap)
         if snap_bytes > MAX_SNAPSHOT_RAM_BYTES:
@@ -1901,6 +2208,11 @@ class SimulationSession:
                 return self.get_metrics(), False
             keys = list(self._history.keys())
             closest = min(keys, key=lambda k: abs(k - int(target_step)))
+            if (
+                closest != self.step_count and getattr(self, "_enhanced_sampling_topology", False)
+                and any(isinstance(bias, (SteeredMDBias, WellTemperedMetadynamics)) for bias in self._enhanced_sampling.biases)
+            ):
+                raise ValueError("Time scrubbing is unavailable with history-dependent connected restraints")
             snap = self._history[closest]
             was_reverse = closest <= self.step_count
             self.step_count = snap.step
@@ -1911,6 +2223,10 @@ class SimulationSession:
             self.box_H[:] = snap.box_H
             self.potential_energy = snap.potential_energy
             self.kinetic_energy = snap.kinetic_energy
+            if snap.thermostat_rng_state is not None:
+                self._rng.bit_generator.state = snap.thermostat_rng_state
+            if snap.thermostat_parameters is not None:
+                self.dt, self.gamma, self.temperature = snap.thermostat_parameters
             return self.get_metrics(), was_reverse
 
     def get_metrics(self) -> Dict[str, Any]:
@@ -1956,7 +2272,15 @@ class SimulationSession:
             ram_bytes = self._compute_ram_bytes()
             ram_mb = float(ram_bytes) / (1024.0 * 1024.0)
             naive_float64_ram_mb = float(n_act) * 160.0 / 1.0e6
-            storage_mode = "ternary-compact" if self.n_real > 200_000 else "float64-full"
+            on_gpu = self.mode == "metal_verlet" and self._gpu_plan is not None and self._gpu_plan.using_gpu
+            stress_available = (
+                self.mode in ("metal_verlet", "cnt_tersoff", "custom_spline", "nanopore_gcmc_nemd")
+                and (self.mode != "custom_spline" or self._custom_spline is not None)
+                and self.efield_z == 0.0 and self._smd_pull is None
+                and getattr(self, "_enhanced_sampling", None) is None
+                and getattr(self, "_plddt_restraint_k", None) is None
+                and vol_nm3 > 0.0
+            )
             memory_savings_ratio = (naive_float64_ram_mb / max(ram_mb, 1e-6)) if n_act > 0 else 1.0
             active_aa_count = (
                 int(self._multiscale_partition.n_all_atom)
@@ -1970,7 +2294,7 @@ class SimulationSession:
                 "n_atoms": n_act,
                 "capacity": int(self.capacity),
                 "active_all_atom_count": active_aa_count,
-                "storage_mode": storage_mode,
+                "storage_mode": "float64-full",
                 "ram_bytes": int(ram_bytes),
                 "ram_mb": round(ram_mb, 4),
                 "naive_float64_ram_mb": round(naive_float64_ram_mb, 4),
@@ -1978,7 +2302,17 @@ class SimulationSession:
                 "potential_energy": float(self.potential_energy),
                 "kinetic_energy": float(self.kinetic_energy),
                 "total_energy": total_e,
+                "energy_unit": "kJ/mol" if self.system.units == "md" else "reduced",
+                "length_unit": "nm" if self.system.units == "md" else "reduced",
+                "force_unit": "kJ/mol/nm" if self.system.units == "md" else "reduced",
+                "force_model": self._force_model_summary(),
                 "temperature_K": float(inst_temp),
+                "integration": {
+                    "dt_ps": self.dt,
+                    "target_temperature_K": self.temperature,
+                    "friction_ps_inv": self.gamma,
+                    "seed": self.seed,
+                },
                 "max_force": f_max,
                 "drift_fraction": float(drift_fraction),
                 "health_status": health_status,
@@ -1987,9 +2321,12 @@ class SimulationSession:
                 "box_lengths_nm": [float(self.box_H[0, 0]), float(self.box_H[1, 1]), float(self.box_H[2, 2])],
                 "box_origin_ang": [0.0, 0.0, 0.0],
                 "volume_nm3": vol_nm3,
-                "stress_zz": float(self.virial[2, 2] / max(vol_nm3, 1e-9)),
+                "volume_unit": "nm^3" if self.system.units == "md" else "reduced",
+                "stress_zz": float(self.virial[2, 2] / vol_nm3) if stress_available else None,
+                "stress_unit": ("kJ/mol/nm^3" if self.system.units == "md" else "reduced") if stress_available else None,
                 "mode": self.mode,
-                "backend": self.hardware.backend if (self.mode == "metal_verlet" and self.hardware.has_gpu) else "cpu",
+                "certification_tier": "certified_production" if self.authored_model is not None else "exploratory_interactive",
+                "backend": self.hardware.backend if on_gpu else "cpu",
                 "history_steps": list(self._history.keys()),
                 "multiscale": (
                     self._multiscale_partition.build_multiscale_summary()
@@ -2004,6 +2341,35 @@ class SimulationSession:
                     "last_dirty_tiles": int(self._last_dirty_tiles),
                 },
             }
+
+    def _force_model_summary(self) -> Optional[Dict[str, Any]]:
+        model = self.authored_model
+        if self.mode == "custom_spline" and self._custom_spline is not None:
+            return {
+                "kind": "custom_radial_spline",
+                "backend": "NumPy",
+                "platform": "CPU",
+                "nonbonded_method": "ForceShiftedRadialSpline",
+                "cutoff_nm": self.rcut if self.system.units == "md" else None,
+                "periodic": True,
+            }
+        if model is None:
+            return None
+        return {
+            "kind": "authored_amber",
+            "certification_tier": "certified_production",
+            "backend": "OpenMM",
+            "platform": model.platform_name,
+            "nonbonded_method": model.nonbonded_method,
+            "cutoff_nm": model.rcut_nm,
+            "lj_switch_nm": model.lj_switch_nm,
+            "ewald_error_tolerance": model.ewald_error_tolerance,
+            "constraints": getattr(model, "constraints", "none"),
+            "hydrogen_mass_amu": getattr(model, "hydrogen_mass_amu", None),
+            "pressure_bar": getattr(model, "pressure_bar", None),
+            "periodic": model.periodic,
+            "initial_velocities": "restart" if model.velocities_nm_ps is not None else "thermal_draw",
+        }
 
     def set_plddt_restraints(
         self,
@@ -2039,7 +2405,15 @@ class SimulationSession:
         active_channel: Optional[str] = None,
     ) -> Dict[str, Any]:
         with self._lock:
-            if temperature is not None:
+            if self.authored_model is not None:
+                if any(value is not None for value in (efield_z, gcmc_mu, strain_rate)) or active_channel == "atomic-stress":
+                    raise ValueError("This steering option is unavailable for authored AMBER sessions")
+                if temperature is not None:
+                    authored_temperature = float(temperature)
+                    if not math.isfinite(authored_temperature) or authored_temperature < 0:
+                        raise ValueError("Authored AMBER temperature must be finite and nonnegative")
+                    self.temperature = authored_temperature
+            elif temperature is not None:
                 self.temperature = max(1.0, float(temperature))
                 act = self.active_mask
                 n_act = int(np.sum(act))
@@ -2077,6 +2451,8 @@ class SimulationSession:
     ) -> Dict[str, Any]:
         """Partition atoms into All-Atom (0), Coarse-Grained (1), and Rigid Scaffold (2) zones."""
         with self._lock:
+            if self.authored_model is not None:
+                raise ValueError("Multiscale dynamics is unavailable for authored AMBER sessions")
             coords_ang = self.positions[: self.n_real] * self.coord_to_ang
             part = assign_multiscale_zones(coords_ang, center_ang, aa_radius_ang, cg_radius_ang)
             self._multiscale_partition = part
@@ -2094,6 +2470,8 @@ class SimulationSession:
     ) -> Dict[str, Any]:
         """Run Beutler soft-core LJ clash relaxation on active atoms and re-evaluate state."""
         with self._lock:
+            if self.authored_model is not None:
+                raise ValueError("Soft-core relaxation is unavailable for authored AMBER sessions")
             n = self.n_real
             relaxed_pos, report = softcore_relax_clashes(
                 self.positions[:n],
@@ -2141,6 +2519,8 @@ class SimulationSession:
     ) -> Dict[str, Any]:
         """Attach or clear an interactive SMD harmonic spring pull on a single atom."""
         with self._lock:
+            if self.authored_model is not None:
+                raise ValueError("Atom steering is unavailable for authored AMBER sessions")
             if atom_index is None or target_ang is None or float(k_spring) <= 0.0:
                 self._smd_pull = None
                 self._evaluate_state()
@@ -2202,7 +2582,7 @@ class SimulationSession:
                 "local_temp_K": float((2.0 / (3.0 * self.k_b)) * ke),
                 "charge": float(self.charges[idx]),
                 "bond_order": float(self.bond_orders_per_atom[idx]),
-                "atomic_stress": float(self.atomic_stress[idx]),
+                "atomic_stress": None if self.authored_model is not None else float(self.atomic_stress[idx]),
                 "ternary_state": float(self.ternary_states[idx]),
             }
 

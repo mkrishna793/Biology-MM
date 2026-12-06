@@ -971,16 +971,21 @@ def parse_amber_prmtop_text(
 
     # Optional residue names
     res_names: Optional[List[str]] = None
+    seq_ids: Optional[List[int]] = None
     res_labels = _read_fixed_strings("RESIDUE_LABEL", width=4)
     res_ptrs = _read_ints("RESIDUE_POINTER")
     if res_labels and res_ptrs and len(res_labels) == len(res_ptrs):
         res_names = ["UNK"] * n_atoms
+        seq_ids = [1] * n_atoms
+        residue_numbers = _read_ints("RESIDUE_NUMBER")
         for r_idx, start_1 in enumerate(res_ptrs):
             start_0 = max(0, start_1 - 1)
             end_0 = (res_ptrs[r_idx + 1] - 1) if (r_idx + 1 < len(res_ptrs)) else n_atoms
             lbl = res_labels[r_idx]
+            seq_id = residue_numbers[r_idx] if len(residue_numbers) == len(res_ptrs) else r_idx + 1
             for a_idx in range(start_0, min(end_0, n_atoms)):
                 res_names[a_idx] = lbl
+                seq_ids[a_idx] = seq_id
 
     explicit_box: Optional[Tuple[float, float, float]] = None
     box_dims = _read_floats("BOX_DIMENSIONS")
@@ -1003,6 +1008,7 @@ def parse_amber_prmtop_text(
         "charges": charges,
         "masses": final_masses,
         "res_names": res_names,
+        "seq_id": seq_ids,
         "explicit_box_nm": explicit_box,
         "coords_synthesized": bool(synthesize_coords),
         "family": "amber",

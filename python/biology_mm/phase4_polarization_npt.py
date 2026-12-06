@@ -287,6 +287,43 @@ def infer_molecules(
     return [np.asarray(g, dtype=np.int32) for g in groups.values()]
 
 
+def _scale_molecular_coordinates(
+    positions_nm: np.ndarray,
+    box_diag_nm: np.ndarray,
+    scale_factors: np.ndarray,
+    molecules: Sequence[np.ndarray],
+    masses: Optional[np.ndarray],
+    *,
+    require_reversible: bool,
+) -> Tuple[np.ndarray, np.ndarray, bool]:
+    pos = np.asarray(positions_nm, dtype=np.float64)
+    box = np.asarray(box_diag_nm, dtype=np.float64).reshape(3)
+    sf = np.asarray(scale_factors, dtype=np.float64).reshape(3)
+    new_box = box * sf
+    new_pos = pos.copy()
+    m_arr = np.ones(pos.shape[0], dtype=np.float64) if masses is None else np.asarray(masses, dtype=np.float64)
+    span_limit = 0.5 * np.minimum(box, new_box)
+
+    for mol in molecules:
+        if len(mol) == 1:
+            idx = int(mol[0])
+            new_pos[idx] = pos[idx] * sf
+            continue
+        p0 = pos[int(mol[0])]
+        # Build a whole image around the anchor and keep the image labels.
+        rel = pos[mol] - p0[None, :]
+        images = np.rint(rel / box)
+        rel -= images * box
+        if require_reversible and np.any(np.ptp(rel, axis=0) >= span_limit):
+            return pos, box, False
+        unwrapped = p0[None, :] + rel
+        w = m_arr[mol]
+        com = np.sum(unwrapped * w[:, None], axis=0) / max(float(np.sum(w)), 1e-12)
+        shift = com * (sf - 1.0)
+        new_pos[mol] = pos[mol] + shift + images * (new_box - box)
+    return new_pos, new_box, True
+
+
 def scale_molecular_coordinates(
     positions_nm: np.ndarray,
     box_diag_nm: np.ndarray,
@@ -294,34 +331,37 @@ def scale_molecular_coordinates(
     molecules: Sequence[np.ndarray],
     masses: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Scale molecular centers-of-mass by `scale_factors (3,)` while preserving internal geometry to < 1e-12."""
-    pos = np.asarray(positions_nm, dtype=np.float64)
-    box = np.asarray(box_diag_nm, dtype=np.float64).reshape(3)
-    sf = np.asarray(scale_factors, dtype=np.float64).reshape(3)
-    new_box = box * sf
-    new_pos = pos.copy()
-    m_arr = np.ones(pos.shape[0], dtype=np.float64) if masses is None else np.asarray(masses, dtype=np.float64)
+    """Scale molecular centers while preserving the internal shape of compact groups.
 
-    for mol in molecules:
-        if mol.size == 1:
-            idx = int(mol[0])
-            new_pos[idx] = pos[idx] * sf
-            continue
-        p0 = pos[int(mol[0])]
-        # Unwrap molecule relative to anchor atom p0 across PBC
-        rel = pos[mol] - p0[None, :]
-        rel -= np.round(rel / box[None, :]) * box[None, :]
-        unwrapped = p0[None, :] + rel
-        w = m_arr[mol]
-        com = np.sum(unwrapped * w[:, None], axis=0) / max(float(np.sum(w)), 1e-12)
-        new_com = com * sf
-        shift = new_com - com
-        new_pos[mol] = pos[mol] + shift[None, :]
+    Each group uses the image around its first atom. A group spanning half
+    a box edge can have ambiguous pair images.
+    """
+    new_pos, new_box, _ = _scale_molecular_coordinates(
+        positions_nm, box_diag_nm, scale_factors, molecules, masses, require_reversible=False,
+    )
     return new_pos, new_box
 
 
+def _reversible_volume_ratio(delta: float, limit: float, minimum_ratio: float = 0.0) -> Optional[float]:
+    """Return a uniform fractional trial's ratio if the reverse trial is supported."""
+    ratio = 1.0 + delta
+    if not math.isfinite(ratio) or ratio <= minimum_ratio:
+        return None
+    # The reverse fractional change is -delta / ratio. Treat invalid changes
+    # as rejected trials so clipping never creates a point mass in the proposal.
+    if abs(delta / ratio) > abs(limit) or 1.0 / ratio <= minimum_ratio:
+        return None
+    return ratio
+
+
 class MolecularMCBarostat:
-    """Molecule-aware Monte Carlo NPT barostat supporting isotropic, semi-isotropic XY (membrane), & anisotropic moves."""
+    """Molecule-aware Monte Carlo NPT barostat with uniform fractional trials.
+
+    Isotropic, semi-isotropic XY, and anisotropic moves reject trials outside
+    the reverse proposal's support. The Metropolis-Hastings probability uses
+    the molecular coordinate Jacobian and the reverse-to-forward proposal ratio.
+    Molecules must span less than half of each box edge in both states.
+    """
 
     def __init__(
         self,
@@ -358,24 +398,34 @@ class MolecularMCBarostat:
         v_old = float(box[0] * box[1] * box[2])
         a_old = float(box[0] * box[1])
 
+        if self.coupling not in ("isotropic", "semi_isotropic_xy", "anisotropic"):
+            raise ValueError(f"Unknown barostat coupling '{self.coupling}'")
         delta = float(self._rng.uniform(-self.max_dv_frac, self.max_dv_frac))
+        min_ratio = 0.0 if self.coupling == "isotropic" else 0.5
+        ratio = _reversible_volume_ratio(delta, self.max_dv_frac, min_ratio)
+        self.attempts += 1
+        if ratio is None:
+            return positions_nm, box, u_old, False
+
         if self.coupling == "isotropic":
-            s = (1.0 + delta) ** (1.0 / 3.0)
+            s = ratio ** (1.0 / 3.0)
             sf = np.array([s, s, s], dtype=np.float64)
         elif self.coupling == "semi_isotropic_xy":
             if self._rng.random() < 0.5:
-                s_xy = math.sqrt(max(1.0 + delta, 0.5))
+                s_xy = math.sqrt(ratio)
                 sf = np.array([s_xy, s_xy, 1.0], dtype=np.float64)
             else:
-                sf = np.array([1.0, 1.0, max(1.0 + delta, 0.5)], dtype=np.float64)
-        elif self.coupling == "anisotropic":
+                sf = np.array([1.0, 1.0, ratio], dtype=np.float64)
+        else:
             axis = int(self._rng.integers(0, 3))
             sf = np.ones(3, dtype=np.float64)
-            sf[axis] = max(1.0 + delta, 0.5)
-        else:
-            raise ValueError(f"Unknown barostat coupling '{self.coupling}'")
+            sf[axis] = ratio
 
-        cand_pos, cand_box = scale_molecular_coordinates(positions_nm, box, sf, self.molecules, masses=masses)
+        cand_pos, cand_box, reversible = _scale_molecular_coordinates(
+            positions_nm, box, sf, self.molecules, masses, require_reversible=True,
+        )
+        if not reversible:
+            return positions_nm, box, u_old, False
         u_new = float(energy_fn(cand_pos, cand_box))
         v_new = float(cand_box[0] * cand_box[1] * cand_box[2])
         a_new = float(cand_box[0] * cand_box[1])
@@ -384,10 +434,10 @@ class MolecularMCBarostat:
         dW = (u_new - u_old) + self.pressure_bar * (v_new - v_old) * BAR_NM3_TO_KJ_MOL
         if self.coupling == "semi_isotropic_xy" and abs(self.surface_tension_bar_nm) > 0.0:
             dW -= self.surface_tension_bar_nm * (a_new - a_old) * BAR_NM3_TO_KJ_MOL
-        dW -= (self.n_molecules / beta) * math.log(max(v_new / max(v_old, 1e-18), 1e-18))
-
-        self.attempts += 1
-        accept = bool(dW <= 0.0 or self._rng.random() < math.exp(-min(beta * dW, 500.0)))
+        # The targeted volume, area, or length scales by ratio. Its uniform
+        # fractional proposal contributes 1 / ratio to the acceptance odds.
+        log_acceptance = -beta * dW + (self.n_molecules - 1) * math.log(ratio)
+        accept = bool(log_acceptance >= 0.0 or self._rng.random() < math.exp(log_acceptance))
         if accept:
             self.accepted += 1
             return cand_pos, cand_box, u_new, True

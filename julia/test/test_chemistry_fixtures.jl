@@ -19,7 +19,10 @@ const REPO = FOUNDATION
 const CACHE = get(ENV, "CHEM_FIXTURE_CACHE",
                   joinpath(homedir(), ".cache", "biology-mm", "chemistry-fixtures"))
 const PYTHON = let p = get(ENV, "CHEM_PYTHON", "")
-    !isempty(p) ? p : something(Sys.which("python3"), Sys.which("python"), "python3")
+    venv_py = joinpath(get(ENV, "BIOLOGY_MM_TOOLS_DIR", joinpath(homedir(), ".cache", "biology-mm")),
+                       ".venv", "bin", "python")
+    !isempty(p) ? p :
+    (isfile(venv_py) ? venv_py : something(Sys.which("python3"), Sys.which("python"), "python3"))
 end
 
 function read_amber_coordinates(path::AbstractString)

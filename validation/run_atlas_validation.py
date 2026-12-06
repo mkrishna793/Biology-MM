@@ -1,9 +1,10 @@
-"""Reproducible AlphaFold pLDDT/PAE + ATLAS-Style Protein Flexibility Validation Suite.
+"""Synthetic protein flexibility smoke test for confidence-guided dynamics.
 
 Benchmarks Biology-MM v2.6.0's confidence-guided multiscale dynamics (`TryteTileFullAtomSession`
 with active-zone DSF Coulomb + `set_plddt_restraints`) on a two-domain AlphaFold-style protein
 with rigid folded cores (pLDDT ~94) and a flexible inter-domain linker/loop (pLDDT ~50),
-verifying PAE domain partitioning, loop-vs-core RMSF separation, and flexibility correlation.
+verifying PAE domain partitioning and loop-vs-core RMSF separation. The comparison
+profile is derived from scaffold restraints and uses no ATLAS trajectory data.
 
 Run:
     PYTHONPATH="python:studio/backend" python3 validation/run_atlas_validation.py
@@ -94,7 +95,7 @@ def build_two_domain_alphafold_pdb() -> tuple[str, np.ndarray, np.ndarray]:
 
 def run_validation() -> dict:
     t0 = time.perf_counter()
-    pdb_text, pae_mat, ref_rmsf = build_two_domain_alphafold_pdb()
+    pdb_text, pae_mat, _ = build_two_domain_alphafold_pdb()
     conf = parse_alphafold_plddt_any(pdb_text, fmt="pdb")
     pae_part = cluster_pae_domains(pae_mat, pae_cutoff_ang=5.0, min_domain_size=15)
 
@@ -141,8 +142,7 @@ def run_validation() -> dict:
         frames.append(sim.positions_nm.copy())
     traj = np.stack(frames, axis=0)
 
-    # Map Peano-reordered atoms back to residue IDs via nearest initial coordinates
-    # (or run with residue_ids mapped via Peano order; here compute atom RMSF and align by restraint_k mask)
+    # Atom RMSF and restraint coefficients both follow the simulation's atom order.
     atom_rmsf = compute_per_residue_rmsf(traj, residue_ids=None)
     is_loop = sim._plddt_restraint_k <= 1e-6
     is_core = sim._plddt_restraint_k >= 200.0
@@ -150,22 +150,20 @@ def run_validation() -> dict:
     mean_core_rmsf = float(np.mean(atom_rmsf[is_core])) if np.any(is_core) else 0.0
     loop_to_core_ratio = mean_loop_rmsf / max(mean_core_rmsf, 1e-6)
 
-    # Evaluate correlation against inverse-pLDDT reference profile aligned on sim atoms
-    # Map each simulated atom to its original index by nearest initial position before MD
-    ref_atom_rmsf = np.repeat(ref_rmsf, 3)
-    # Match via restraint_k ordering consistency (core vs loop ground truth)
+    # This illustrative atom-level profile comes from the same restraint mask.
     ref_for_sim = np.where(is_loop, 2.6, 0.6)
-    atlas_rep = evaluate_atlas_flexibility("AF-TwoDomain-60res", atom_rmsf, ref_for_sim)
+    proxy_report = evaluate_atlas_flexibility("synthetic-two-domain-atom-proxy", atom_rmsf, ref_for_sim)
 
     elapsed = time.perf_counter() - t0
     passed = (
         len(pae_part.domains) == 2
         and len(pae_part.hinge_residues) == 12
         and loop_to_core_ratio > 1.35
-        and atlas_rep.pearson_r > 0.50
+        and proxy_report.pearson_r > 0.50
         and m["health_status"] == "bounded"
     )
     result = {
+        "reference_source": "synthetic_restraint_proxy",
         "passed": bool(passed),
         "elapsed_s": round(elapsed, 3),
         "n_domains_detected": len(pae_part.domains),
@@ -173,17 +171,20 @@ def run_validation() -> dict:
         "mean_loop_rmsf_ang": round(mean_loop_rmsf, 4),
         "mean_core_rmsf_ang": round(mean_core_rmsf, 4),
         "loop_to_core_rmsf_ratio": round(loop_to_core_ratio, 3),
-        "pearson_r": round(atlas_rep.pearson_r, 4),
-        "spearman_rho": round(atlas_rep.spearman_rho, 4),
+        "pearson_r": round(proxy_report.pearson_r, 4),
+        "spearman_rho": round(proxy_report.spearman_rho, 4),
         "final_health": m["health_status"],
         "final_temp_K": round(float(m["temperature_K"]), 2),
         "final_drift": float(m["drift_fraction"]),
     }
 
-    report_md = f"""# Biology-MM v2.6.0 AlphaFold pLDDT/PAE & ATLAS-Style Flexibility Validation
+    report_md = f"""# Biology-MM synthetic protein flexibility smoke test
 
 **Status:** `{'PASS' if passed else 'FAIL'}` ({elapsed:.2f}s)  
 **Reproduce:** `PYTHONPATH="python:studio/backend" python3 validation/run_atlas_validation.py`
+
+The RMSF comparison uses an illustrative atom-level profile derived from the
+imposed scaffold restraints. It provides no comparison with ATLAS data.
 
 | Metric | Measured Value | Target / Criterion |
 | :--- | ---: | :--- |
@@ -192,12 +193,12 @@ def run_validation() -> dict:
 | Flexible Loop Mean RMSF (`pLDDT < 70`) | `{result['mean_loop_rmsf_ang']} Å` | Higher mobility than rigid core |
 | Rigid Core Mean RMSF (`pLDDT >= 90`) | `{result['mean_core_rmsf_ang']} Å` | Anchored by smooth pLDDT restraints |
 | Loop / Core RMSF Ratio | **`{result['loop_to_core_rmsf_ratio']}×`** | `> 1.35×` |
-| Flexibility Pearson $r$ | **`{result['pearson_r']}`** | `> 0.50` |
+| Pearson $r$ versus synthetic restraint proxy | **`{result['pearson_r']}`** | `> 0.50` |
 | Simulation Health / Shadow-$H$ Drift | **`{result['final_health']}`** (`{result['final_drift']:.2e}`) | `bounded` |
 """
     (REPO_ROOT / "validation" / "ATLAS_VALIDATION_REPORT.md").write_text(report_md, encoding="utf-8")
     (REPO_ROOT / "validation" / "atlas_validation_results.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    print(f"[{'PASS' if passed else 'FAIL'}] AlphaFold PAE/pLDDT & ATLAS Flexibility Validation ({elapsed:.2f}s): "
+    print(f"[{'PASS' if passed else 'FAIL'}] Synthetic protein flexibility smoke test ({elapsed:.2f}s): "
           f"domains={result['n_domains_detected']}, hinges={result['n_hinge_residues']}, "
           f"loop/core RMSF={result['loop_to_core_rmsf_ratio']}x, r={result['pearson_r']}")
     return result

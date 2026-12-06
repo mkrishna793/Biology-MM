@@ -99,6 +99,55 @@ using FoundationCore.SymplecticTernary
     # ==========================================================================
     # 2. Nonbonded GPU Evaluator Parity & Central Finite Differences
     # ==========================================================================
+    @testset "Metal cutoff and cell-gradient parity at the tile threshold" begin
+        if :metal in available_gpu_backends()
+            cutoff = 2.0
+            delta = [0.68, 0.71, 0.79]
+            r = norm(delta)
+            # Unit sigma and epsilon give an independent single-pair reference.
+            lj(x) = 4 * (x^-12 - x^-6)
+            dlj(x) = 24 * (x^-7 - 2 * x^-13)
+
+            for N in (4096, 4097), mode in (:trunc, :lfs), triclinic in (false, true)
+                H = triclinic ? [70.0 4.0 2.0; 0.0 70.0 3.0; 0.0 0.0 70.0] :
+                                70.0 * Matrix{Float64}(I, 3, 3)
+                box = triclinic ? TriclinicBox(H) : OrthorhombicBox((70.0, 70.0, 70.0))
+                q = zeros(3, N)
+                q[:, 1] .= [0.8, 1.2, 1.6]
+                q[:, 2] .= q[:, 1] .- delta .+ H[:, 1]
+                for i in 3:N
+                    ix, rem_i = divrem(i - 3, 256)
+                    iy, iz = divrem(rem_i, 16)
+                    q[:, i] .= (5.0 + 4ix, 5.0 + 4iy, 5.0 + 4iz)
+                end
+
+                fac = TriumTiledNonbondedFactor(
+                    ones(N), [1.0; 1.0; zeros(N - 2)], zeros(N);
+                    rcut = cutoff, lj_mode = mode,
+                    cache = Neighbors.TilePairCache(q, box, cutoff, 0.2)
+                )
+                # CSR materializes one pair. A tile-stream plan never materializes pairs.
+                @test gpu_verlet_num_pairs(fac, q, box; backend = :metal) ==
+                    (N == 4097 && mode === :trunc ? 0 : 1)
+
+                dcut = mode === :lfs ? dlj(cutoff) : 0.0
+                expected_energy = lj(r) - lj(cutoff) - dcut * (r - cutoff)
+                expected_force = -(dlj(r) - dcut) / r .* delta
+                expected_gradient = -expected_force * (H \ delta)'
+                F = zeros(3, N)
+                G = zeros(3, 3)
+                E = eval_lj_dsf_gpu!(F, G, q, box, fac; backend = :metal)
+                @test E ≈ expected_energy atol = 2e-5
+                @test F[:, 1] ≈ expected_force atol = 1e-4
+                @test F[:, 2] ≈ -expected_force atol = 1e-4
+                @test iszero(F[:, 3:end])
+                @test G ≈ expected_gradient atol = 2e-6
+            end
+        else
+            @test_skip :metal in available_gpu_backends()
+        end
+    end
+
     @testset "2. eval_lj_dsf_gpu! Parity (Orthorhombic, Triclinic, Topology)" begin
         clear_gpu_plan_cache!()
         rng = MersenneTwister(202604)

@@ -258,7 +258,7 @@ echo "=============================================================="
 if [ -n "$PYTHON_BIN" ] && [ -x "$PYTHON_BIN" ]; then
   (
     cd "$REPO_ROOT"
-    PYTHONPATH="$REPO_ROOT/python" "$PYTHON_BIN" -m pytest -q "$REPO_ROOT/python/tests/test_biology_mm_sdk.py"
+    PYTHONPATH="$REPO_ROOT/python${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -m pytest -q "$REPO_ROOT/python/tests"
   )
   echo "Python SDK (biology_mm) tests: OK"
 else

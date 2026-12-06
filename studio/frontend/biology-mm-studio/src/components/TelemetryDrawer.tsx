@@ -111,7 +111,7 @@ export function TelemetryDrawer({
       temp.push(m.temperature_K);
       maxForce.push(m.max_force);
       throughput.push(m.ns_per_day_2fs);
-      stressZZ.push(m.stress_zz);
+      if (m.stress_zz !== null) stressZZ.push(m.stress_zz);
     }
 
     const [eMin, eMax] = getBounds([totalE, potE, kinE]);
@@ -150,7 +150,7 @@ export function TelemetryDrawer({
             <strong>{latest ? latest.ns_per_day_2fs.toFixed(2) : '—'}</strong> ns/day
           </span>
           <span className="bmm-telem-pill">
-            Stress zz <strong>{latest ? latest.stress_zz.toFixed(3) : '—'}</strong>
+            Stress zz <strong>{latest?.stress_zz?.toFixed(3) ?? '—'}</strong>
           </span>
         </div>
 
@@ -216,7 +216,7 @@ export function TelemetryDrawer({
 
           <SingleSparkCard
             label="Axial Stress zz"
-            valueText={latest ? latest.stress_zz.toFixed(3) : '—'}
+            valueText={latest?.stress_zz?.toFixed(3) ?? '—'}
             values={series.stressZZ}
             strokeClass="bmm-spark-line-stress"
           />

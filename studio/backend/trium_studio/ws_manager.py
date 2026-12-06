@@ -13,9 +13,9 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from .engine_core import (
     PHYSICS_CHANNEL_NAMES,
-    LatestFrameBuffer,
     SimulationSession,
 )
+from .protocol import MSG_FRAME_FULL, unpack_header
 
 PALETTE_NAMES: Tuple[str, ...] = (
     "plasma",
@@ -25,6 +25,18 @@ PALETTE_NAMES: Tuple[str, ...] = (
     "stress-inferno",
     "ternary-triad",
 )
+
+
+@dataclass(frozen=True)
+class _Publication:
+    sequence: int
+    revision: int
+    frame: bytes
+    metrics: Dict[str, Any]
+    topology: Optional[bytes] = None
+    volume: Optional[bytes] = None
+    overlay: Optional[bytes] = None
+    reversed_step: bool = False
 
 
 @dataclass
@@ -39,11 +51,14 @@ class ManagedSession:
     show_overlays: bool = False
     show_volume: bool = False
     camera_roi: Optional[Tuple[List[float], float, int]] = None
-    frame_buffer: LatestFrameBuffer = field(default_factory=LatestFrameBuffer)
     lock: threading.RLock = field(default_factory=threading.RLock)
     stop_event: threading.Event = field(default_factory=threading.Event)
     worker_thread: Optional[threading.Thread] = None
     last_error: Optional[str] = None
+    topology_revision: int = 0
+    publication: Optional[_Publication] = None
+    recovery: Optional[_Publication] = None
+    force_keyframe: bool = False
     created_at: float = field(default_factory=time.time)
 
 
@@ -84,8 +99,9 @@ class SessionManager:
             record = self._sessions.pop(session_id, None)
         if record is None:
             return False
-        record.playing = False
-        record.stop_event.set()
+        with record.lock:
+            record.playing = False
+            record.stop_event.set()
         if record.worker_thread is not None and record.worker_thread.is_alive():
             record.worker_thread.join(timeout=0.5)
         record.session.close()
@@ -127,14 +143,9 @@ class SessionManager:
                 continue
             t0 = time.perf_counter()
             try:
-                steps = self._steps_per_tick(record.session)
-                metrics = record.session.step(n_steps=steps)
-                frame_pkt = record.session.encode_frame_packet(
-                    channel_name=record.active_channel,
-                    camera_roi=record.camera_roi,
-                )
-                vol_pkt = record.session.encode_volume_packet() if record.show_volume else None
-                record.frame_buffer.push(frame_pkt, metrics, volume_packet=vol_pkt)
+                with record.lock:
+                    if record.playing:
+                        self.step_session(record, self._steps_per_tick(record.session))
             except Exception as exc:
                 with record.lock:
                     record.last_error = str(exc) or repr(exc)
@@ -143,6 +154,41 @@ class SessionManager:
             sleep_s = max(0.005, 0.033 - elapsed)
             time.sleep(sleep_s)
 
+    def step_session(self, record: ManagedSession, n_steps: int) -> Dict[str, Any]:
+        with record.lock:
+            metrics = record.session.step(n_steps=n_steps)
+            self.push_current_frame(record, metrics=metrics)
+            return metrics
+
+    def insert_molecule(self, record: ManagedSession, **molecule: Any) -> Dict[str, Any]:
+        with record.lock:
+            if record.stop_event.is_set():
+                raise RuntimeError("Simulation session is closing")
+            result = record.session.insert_molecule(**molecule)
+            record.topology_revision += 1
+            result["metrics"]["session_id"] = record.session_id
+            try:
+                self.push_current_frame(record, metrics=result["metrics"])
+            except Exception as exc:
+                # The physical edit committed; surface a stream error separately.
+                record.last_error = str(exc) or repr(exc)
+            return result
+
+    def scrub_session(self, record: ManagedSession, target_step: int) -> Tuple[Dict[str, Any], bool]:
+        with record.lock:
+            metrics, reversed_step = record.session.scrub_to_step(target_step)
+            record.force_keyframe = True
+            self.push_current_frame(record, metrics=metrics, reversed_step=reversed_step)
+            return metrics, reversed_step
+
+    def set_focus_zone(self, record: ManagedSession, **focus: Any) -> Dict[str, Any]:
+        with record.lock:
+            summary = record.session.set_focus_zone(**focus)
+            if not isinstance(record.session, SimulationSession):
+                record.topology_revision += 1
+            self.push_current_frame(record)
+            return summary
+
     def push_current_frame(
         self,
         record: ManagedSession,
@@ -150,14 +196,62 @@ class SessionManager:
         reversed_step: bool = False,
         include_volume: bool = False,
     ) -> None:
-        m = metrics if metrics is not None else record.session.get_metrics()
-        frame_pkt = record.session.encode_frame_packet(
-            channel_name=record.active_channel,
-            reversed_step=reversed_step,
-            camera_roi=record.camera_roi,
-        )
-        vol_pkt = record.session.encode_volume_packet() if (include_volume or record.show_volume) else None
-        record.frame_buffer.push(frame_pkt, m, volume_packet=vol_pkt)
+        with record.lock, record.session._lock:
+            prior = record.publication
+            changed_topology = prior is None or prior.revision != record.topology_revision
+            changed_channel = prior is not None and (
+                (unpack_header(prior.frame).reserved & 0xFF) != PHYSICS_CHANNEL_NAMES.index(record.active_channel)
+            )
+            keyframe = changed_topology or changed_channel or record.force_keyframe or reversed_step
+            if (
+                metrics is not None
+                and (
+                    metrics.get("step") != record.session.step_count
+                    or (
+                        record.topology_revision and isinstance(record.session, SimulationSession)
+                        and metrics.get("n_atoms") != record.session.n_real
+                    )
+                )
+            ):
+                metrics = None
+                reversed_step = False
+            # Encoding affects the engine's shared dirty tracker. If any
+            # part of publication fails, the next successful frame is full.
+            record.force_keyframe = True
+            frame = record.session.encode_frame_packet(
+                channel_name=record.active_channel,
+                reversed_step=reversed_step,
+                camera_roi=None if keyframe else record.camera_roi,
+                use_delta=False if keyframe else None,
+            )
+            if metrics is None:
+                metrics = record.session.get_metrics()
+            record.publication = _Publication(
+                sequence=1 if prior is None else prior.sequence + 1,
+                revision=record.topology_revision,
+                frame=frame,
+                metrics=dict(metrics),
+                topology=record.session.encode_topology_packet() if changed_topology else prior.topology,
+                volume=record.session.encode_volume_packet() if include_volume or record.show_volume else None,
+                overlay=record.session.encode_overlay_packet() if record.show_overlays else None,
+                reversed_step=reversed_step,
+            )
+            record.recovery = None
+            record.force_keyframe = False
+
+    def _initial_stream_snapshot(
+        self, record: ManagedSession,
+    ) -> Tuple[int, int, bytes, bytes, bytes, Dict[str, Any]]:
+        with record.lock, record.session._lock:
+            record.force_keyframe = True
+            return (
+                record.publication.sequence if record.publication is not None else 0,
+                record.topology_revision,
+                record.session.encode_topology_packet(),
+                record.session.encode_frame_packet(record.active_channel, use_delta=False),
+                record.session.encode_overlay_packet(),
+                record.session.get_metrics(),
+            )
 
     async def handle_websocket(self, websocket: WebSocket, session_id: str) -> None:
         await websocket.accept()
@@ -169,21 +263,11 @@ class SessionManager:
 
         # Send initial topology, frame, overlays, and metrics snapshot
         try:
-            topo_pkt = await asyncio.to_thread(record.session.encode_topology_packet)
-            await websocket.send_bytes(topo_pkt)
-
-            frame_pkt = await asyncio.to_thread(
-                record.session.encode_frame_packet,
-                record.active_channel,
-                False,
-                record.camera_roi,
+            sequence, revision, topo_pkt, frame_pkt, overlay_pkt, init_metrics = await asyncio.to_thread(
+                self._initial_stream_snapshot, record
             )
-            await websocket.send_bytes(frame_pkt)
-
-            overlay_pkt = await asyncio.to_thread(record.session.encode_overlay_packet)
-            await websocket.send_bytes(overlay_pkt)
-
-            init_metrics = await asyncio.to_thread(record.session.get_metrics)
+            for packet in (topo_pkt, frame_pkt, overlay_pkt):
+                await websocket.send_bytes(packet)
             init_metrics["session_id"] = session_id
             init_metrics["dropped_frames"] = 0
             await websocket.send_json({"type": "metrics", "metrics": init_metrics})
@@ -200,7 +284,7 @@ class SessionManager:
             await websocket.close(code=1011)
             return
 
-        send_task = asyncio.create_task(self._sender_loop(websocket, record))
+        send_task = asyncio.create_task(self._sender_loop(websocket, record, sequence, revision))
         recv_task = asyncio.create_task(self._receiver_loop(websocket, record))
         done, pending = await asyncio.wait(
             {send_task, recv_task},
@@ -217,15 +301,49 @@ class SessionManager:
             except Exception:
                 pass
 
-    async def _sender_loop(self, websocket: WebSocket, record: ManagedSession) -> None:
+    def _stream_update(
+        self, record: ManagedSession, sequence: int, revision: int,
+    ) -> Tuple[Optional[_Publication], Optional[str]]:
+        with record.lock:
+            latest = record.publication
+            error = record.last_error
+            if latest is None or sequence >= latest.sequence:
+                return None, error
+            if unpack_header(latest.frame).msg_type == MSG_FRAME_FULL:
+                return latest, error
+            if revision == latest.revision and sequence == latest.sequence - 1:
+                return latest, error
+
+            if record.recovery is None:
+                with record.session._lock:
+                    # The recovery baseline may include movements smaller than
+                    # the sparse threshold. A shared full frame reconciles the
+                    # recovered and already-current viewers on the next publish.
+                    record.force_keyframe = True
+                    record.recovery = _Publication(
+                        sequence=latest.sequence,
+                        revision=record.topology_revision,
+                        frame=record.session.encode_frame_packet(
+                            record.active_channel, reversed_step=latest.reversed_step,
+                            use_delta=False,
+                        ),
+                        metrics=record.session.get_metrics(),
+                        topology=latest.topology if latest.revision == record.topology_revision
+                        else record.session.encode_topology_packet(),
+                        volume=latest.volume if latest.revision == record.topology_revision else None,
+                        overlay=record.session.encode_overlay_packet() if record.show_overlays else None,
+                    )
+            return record.recovery, error
+
+    async def _sender_loop(
+        self, websocket: WebSocket, record: ManagedSession, sequence: int, revision: int,
+    ) -> None:
+        last_error = None
+        dropped_frames = 0
         while True:
-            err: Optional[str] = None
-            with record.lock:
-                if record.last_error is not None:
-                    err = record.last_error
-                    record.last_error = None
-            if err is not None:
-                await websocket.send_json({"type": "error", "error": err})
+            publication, error = await asyncio.to_thread(self._stream_update, record, sequence, revision)
+            if error is not None and error != last_error:
+                await websocket.send_json({"type": "error", "error": error})
                 await websocket.send_json(
                     {
                         "type": "state",
@@ -234,19 +352,19 @@ class SessionManager:
                         "palette": record.palette,
                     }
                 )
-            frame_pkt, metrics, vol_pkt, dropped = record.frame_buffer.pop_latest()
-            if frame_pkt is not None:
-                await websocket.send_bytes(frame_pkt)
-                if vol_pkt is not None:
-                    await websocket.send_bytes(vol_pkt)
-                if record.show_overlays:
-                    ov_pkt = await asyncio.to_thread(record.session.encode_overlay_packet)
-                    await websocket.send_bytes(ov_pkt)
-                if metrics is not None:
-                    payload = dict(metrics)
-                    payload["session_id"] = record.session_id
-                    payload["dropped_frames"] = dropped
-                    await websocket.send_json({"type": "metrics", "metrics": payload})
+            last_error = error
+            if publication is not None:
+                topology = publication.topology if publication.revision != revision else None
+                for packet in (topology, publication.frame, publication.volume, publication.overlay):
+                    if packet is not None:
+                        await websocket.send_bytes(packet)
+                payload = dict(publication.metrics)
+                payload["session_id"] = record.session_id
+                dropped_frames += publication.sequence - sequence - 1
+                payload["dropped_frames"] = dropped_frames
+                await websocket.send_json({"type": "metrics", "metrics": payload})
+                sequence = publication.sequence
+                revision = publication.revision
             await asyncio.sleep(0.016)
 
     async def _receiver_loop(self, websocket: WebSocket, record: ManagedSession) -> None:
@@ -260,9 +378,11 @@ class SessionManager:
             try:
                 if kind == "play":
                     with record.lock:
+                        if record.stop_event.is_set():
+                            raise ValueError("Simulation session is closing")
                         record.last_error = None
                         record.playing = True
-                    self._ensure_worker(record)
+                        self._ensure_worker(record)
                     await websocket.send_json(
                         {
                             "type": "state",
@@ -272,7 +392,8 @@ class SessionManager:
                         }
                     )
                 elif kind == "pause":
-                    record.playing = False
+                    with record.lock:
+                        record.playing = False
                     await websocket.send_json(
                         {
                             "type": "state",
@@ -283,18 +404,12 @@ class SessionManager:
                     )
                 elif kind == "step":
                     n_steps = max(1, int(msg.get("n_steps", 1)))
-                    metrics = await asyncio.to_thread(record.session.step, n_steps)
-                    await asyncio.to_thread(self.push_current_frame, record, metrics, False)
+                    await asyncio.to_thread(self.step_session, record, n_steps)
                 elif kind == "scrub":
                     target_step = int(msg.get("target_step", msg.get("step", 0)))
-                    metrics, was_rev = await asyncio.to_thread(record.session.scrub_to_step, target_step)
-                    await asyncio.to_thread(self.push_current_frame, record, metrics, was_rev)
+                    await asyncio.to_thread(self.scrub_session, record, target_step)
                 elif kind == "steer":
-                    if "palette" in msg and msg["palette"] in PALETTE_NAMES:
-                        record.palette = str(msg["palette"])
                     ch = msg.get("active_channel")
-                    if ch in PHYSICS_CHANNEL_NAMES:
-                        record.active_channel = str(ch)
                     metrics = await asyncio.to_thread(
                         record.session.steer,
                         temperature=msg.get("temperature"),
@@ -303,14 +418,18 @@ class SessionManager:
                         strain_rate=msg.get("strain_rate"),
                         active_channel=ch,
                     )
+                    if "palette" in msg and msg["palette"] in PALETTE_NAMES:
+                        record.palette = str(msg["palette"])
+                    if ch in PHYSICS_CHANNEL_NAMES:
+                        record.active_channel = str(ch)
                     await asyncio.to_thread(self.push_current_frame, record, metrics, False)
                 elif kind == "set_channel":
                     ch = str(msg.get("channel", ""))
                     if ch not in PHYSICS_CHANNEL_NAMES:
                         await websocket.send_json({"type": "error", "error": f"Unknown channel '{ch}'"})
                         continue
-                    record.active_channel = ch
                     record.session.steer(active_channel=ch)
+                    record.active_channel = ch
                     await asyncio.to_thread(self.push_current_frame, record, None, False)
                     await websocket.send_json(
                         {
@@ -347,12 +466,12 @@ class SessionManager:
                     await websocket.send_bytes(ov_pkt)
                 elif kind == "camera_roi":
                     center = msg.get("center_ang")
-                    if center is None:
-                        record.camera_roi = None
-                    else:
-                        radius = float(msg.get("radius_ang", 30.0))
-                        max_atoms = int(msg.get("max_atoms", 262_144))
-                        record.camera_roi = ([float(c) for c in center], radius, max_atoms)
+                    radius = float(msg.get("radius_ang", 30.0))
+                    max_atoms = int(msg.get("max_atoms", 262_144))
+                    with record.lock:
+                        if center is None and record.camera_roi is not None:
+                            record.force_keyframe = True
+                        record.camera_roi = None if center is None else ([float(c) for c in center], radius, max_atoms)
                     await asyncio.to_thread(self.push_current_frame, record, None, False)
                 elif kind == "inspect_atom":
                     idx = int(msg["index"])
@@ -365,8 +484,9 @@ class SessionManager:
                         continue
                     aa_r = float(msg.get("aa_radius_ang", 15.0))
                     cg_r = float(msg.get("cg_radius_ang", 35.0))
-                    summary = await asyncio.to_thread(record.session.set_focus_zone, center, aa_r, cg_r)
-                    await asyncio.to_thread(self.push_current_frame, record, None, False)
+                    summary = await asyncio.to_thread(
+                        self.set_focus_zone, record, center_ang=center, aa_radius_ang=aa_r, cg_radius_ang=cg_r,
+                    )
                     await websocket.send_json({"type": "multiscale", "multiscale": summary})
                 elif kind == "relax_clashes":
                     max_steps = int(msg.get("max_steps", 40))

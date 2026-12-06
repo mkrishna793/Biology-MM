@@ -1,16 +1,17 @@
 import {
   Component,
   useCallback,
-  useEffect,
   useState,
   useSyncExternalStore,
   type ChangeEvent,
   type ErrorInfo,
-  type KeyboardEvent,
   type ReactNode,
 } from 'react';
 import { MolstarViewport } from './components/MolstarViewport.js';
-import type { BiologyMmStudioStore } from './studio-store.js';
+import { DesktopViewerControls } from './components/DesktopViewerControls.js';
+import { TrajectoryTransport } from './components/TrajectoryTransport.js';
+import { WorkbenchEditor } from './components/WorkbenchEditor.js';
+import type { BiologyMmStudioStore, StudioStoreState } from './studio-store.js';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -62,131 +63,100 @@ export class StudioErrorBoundary extends Component<
   }
 }
 
-function WideCodeEditorDrawer({ store }: { store: BiologyMmStudioStore }) {
-  const snap = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+const subscribeWithoutStore = () => () => {};
+const emptySnapshot = () => null;
 
-  useEffect(() => {
-    if (!snap.wideCodeEditorOpen) return;
-    const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        store.setWideCodeEditorOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [snap.wideCodeEditorOpen, store]);
-
-  if (!snap.wideCodeEditorOpen) return null;
-
-  const handleTextareaKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-      e.preventDefault();
-      void store.runCode();
-      return;
-    }
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      const target = e.currentTarget;
-      const start = target.selectionStart;
-      const end = target.selectionEnd;
-      const next = `${target.value.slice(0, start)}  ${target.value.slice(end)}`;
-      store.setCodeText(next);
-      queueMicrotask(() => {
-        target.selectionStart = target.selectionEnd = start + 2;
-      });
-    }
-  };
+function SessionFacts({ state }: { state: StudioStoreState | null }) {
+  const metrics = state?.metrics;
+  if (!metrics) return null;
+  const presetUnits = state?.presets.find((preset) => preset.id === state.activePresetId)?.units;
+  const energyUnit = (metrics.energy_unit === 'reduced' ? 'reduced units' : metrics.energy_unit) ?? (presetUnits === 'md' ? 'kJ/mol' : presetUnits === 'reduced' ? 'reduced units' : null);
 
   return (
-    <aside className="bmm-wide-editor-drawer" aria-label="Wide Python Simulation Editor">
-      <div className="bmm-wide-editor-hdr">
-        <div className="bmm-wide-editor-title">
-          <strong>Biology-MM Python Lab</strong>
-          <span>{snap.sessionTitle}</span>
-        </div>
-        <div className="bmm-wide-editor-actions">
-          <select
-            className="msp-form-control"
-            aria-label="Wide Editor Template"
-            value={snap.activePresetId ?? ''}
-            onChange={(e: ChangeEvent<HTMLSelectElement>) => {
-              const preset = snap.presets.find((p) => p.id === e.target.value);
-              if (preset) store.setCodeText(preset.code_template);
-            }}
-          >
-            <option value="" disabled>
-              Select Template...
-            </option>
-            {snap.presets.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.title}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="bmm-wide-btn"
-            onClick={() => store.insertActiveStructureSnippet()}
-          >
-            + active_structure
-          </button>
-          <button
-            type="button"
-            className="bmm-wide-btn is-primary"
-            disabled={snap.codeRunning || !snap.codeText.trim()}
-            onClick={() => void store.runCode()}
-          >
-            {snap.codeRunning ? 'Running...' : 'Run (⌘/Ctrl+Enter)'}
-          </button>
-          <button
-            type="button"
-            className="bmm-wide-btn"
-            onClick={() => store.setWideCodeEditorOpen(false)}
-          >
-            Close (Esc)
-          </button>
-        </div>
+    <dl className="bmm-session-facts" aria-label="Simulation metrics">
+      <div><dt>Atoms</dt><dd>{metrics.n_atoms.toLocaleString()}</dd></div>
+      <div>
+        <dt>Engine</dt>
+        <dd>{metrics.force_model ? `${metrics.force_model.backend} · ${metrics.force_model.platform}` : metrics.backend || '—'}</dd>
       </div>
+      {metrics.force_model && <div><dt>Nonbonded</dt><dd>{metrics.force_model.nonbonded_method}</dd></div>}
+      {metrics.force_model?.kind === 'authored_amber' && metrics.force_model.initial_velocities && (
+        <div><dt>Initial velocities</dt><dd>{metrics.force_model.initial_velocities === 'restart' ? 'Restart file' : 'Thermal draw'}</dd></div>
+      )}
+      {energyUnit && Number.isFinite(metrics.potential_energy) &&
+        <div><dt>Potential energy</dt><dd>{metrics.potential_energy.toLocaleString(undefined, { maximumFractionDigits: 2 })} {energyUnit}</dd></div>}
+    </dl>
+  );
+}
 
-      <textarea
-        className="bmm-wide-textarea"
-        aria-label="Wide Python Editor"
-        spellCheck={false}
-        value={snap.codeText}
-        onChange={(e: ChangeEvent<HTMLTextAreaElement>) => store.setCodeText(e.target.value)}
-        onKeyDown={handleTextareaKeyDown}
-        placeholder="Write Biology-MM Python code here (Cmd/Ctrl+Enter to execute)..."
-      />
+function Workbench() {
+  const [store, setStore] = useState<BiologyMmStudioStore | null>(null);
+  const [desktopBusy, setDesktopBusy] = useState(false);
+  const handleStoreReady = useCallback((next: BiologyMmStudioStore | null) => setStore(next), []);
+  const state = useSyncExternalStore(
+    store?.subscribe ?? subscribeWithoutStore,
+    store?.getSnapshot ?? emptySnapshot,
+    store?.getSnapshot ?? emptySnapshot,
+  );
+  const engineBusy = Boolean(state?.isLoading || state?.isBusy || state?.codeRunning);
+  const connection = state?.frameStats.wsConnected ? 'Stream connected' :
+    state?.isLoading ? 'Connecting' : state?.capabilities ? 'Engine available' : 'Engine disconnected';
 
-      {snap.codeRunResult && (
-        <div className={`bmm-wide-console ${snap.codeRunResult.ok ? 'is-ok' : 'is-err'}`}>
-          <div className="bmm-wide-console-hdr">
-            <span>{snap.codeRunResult.ok ? 'OK' : 'ERROR'}</span>
-            <span>{snap.codeRunResult.elapsed_ms.toFixed(1)} ms</span>
-          </div>
-          {snap.codeRunResult.stdout && <pre>{snap.codeRunResult.stdout}</pre>}
-          {snap.codeRunResult.stderr && <pre className="is-stderr">{snap.codeRunResult.stderr}</pre>}
-          {snap.codeRunResult.error && <pre className="is-stderr">{snap.codeRunResult.error}</pre>}
+  function openStructure(event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = '';
+    if (files.length && store) void store.uploadStructureFile(files[0], undefined, files.slice(1));
+  }
+
+  return (
+    <div className="bmm-studio-root bmm-workbench">
+      <header className="bmm-workbench-header">
+        <div className="bmm-brand">
+          <span className="bmm-brand-mark" aria-hidden="true">B</span>
+          <h1>Biology-MM <span>Studio</span></h1>
+        </div>
+        <div className="bmm-header-tools">
+          <span className="bmm-connection" data-connected={Boolean(state?.frameStats.wsConnected)}>
+            <span aria-hidden="true" />{connection}
+          </span>
+          <label className="bmm-upload" data-disabled={!state?.capabilities || engineBusy || desktopBusy}>
+            <input type="file" multiple accept=".pdb,.ent,.cif,.mmcif,.gro,.xyz,.data,.prmtop,.parm7,.inpcrd,.rst7,.psf,.json,.crd"
+              aria-label="Open structure files" disabled={!state?.capabilities || engineBusy || desktopBusy}
+              onChange={openStructure} />
+            Open structure
+          </label>
+        </div>
+      </header>
+      {state?.error && (
+        <div className="bmm-workbench-error" role="alert">
+          <span>{state.error}</span>
+          <button type="button" onClick={() => store?.clearError()} aria-label="Dismiss engine error">×</button>
         </div>
       )}
-    </aside>
+      <main className="bmm-workbench-content">
+        <section className="bmm-visualization" aria-label="Molecular structure workbench">
+          <div className="bmm-viewport-heading">
+            <div className="bmm-structure-title">
+              <span>Structure</span>
+              <h2 title={state?.sessionTitle}>{state?.sessionId ? state.sessionTitle : 'Molecular viewport'}</h2>
+            </div>
+            <DesktopViewerControls sessionId={state?.sessionId ?? null} live={Boolean(state?.isPlaying)}
+              busy={desktopBusy} sessionBusy={engineBusy} onBusy={setDesktopBusy} stopRun={() => store?.setPlaying(false)} />
+          </div>
+          <div className="bmm-canvas-region">
+            <MolstarViewport onStoreReady={handleStoreReady} />
+          </div>
+          <SessionFacts state={state} />
+          <TrajectoryTransport store={store} state={state} suspended={desktopBusy} />
+        </section>
+        <WorkbenchEditor store={store} state={state} />
+      </main>
+    </div>
   );
 }
 
 export function App() {
-  const [store, setStore] = useState<BiologyMmStudioStore | null>(null);
-  const handleStoreReady = useCallback((s: BiologyMmStudioStore | null) => {
-    setStore(s);
-  }, []);
-
-  return (
-    <StudioErrorBoundary>
-      <div className="bmm-studio-root">
-        <MolstarViewport onStoreReady={handleStoreReady} />
-        {store && <WideCodeEditorDrawer store={store} />}
-      </div>
-    </StudioErrorBoundary>
-  );
+  return <StudioErrorBoundary><Workbench /></StudioErrorBoundary>;
 }
 
 export default App;

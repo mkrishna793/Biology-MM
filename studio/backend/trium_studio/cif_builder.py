@@ -111,6 +111,9 @@ def build_mmcif_from_session(session, channel: Optional[str] = None) -> str:
     is_nonperiodic_session = hasattr(session, "_is_periodic_box") and (not bool(getattr(session, "_is_periodic_box", False)))
     has_explicit_noncrystal = isinstance(meta, dict) and ("crystallographic" in meta) and (not bool(meta["crystallographic"]))
     emit_cell = is_crystal or (not is_nonperiodic_session and not has_explicit_noncrystal)
+    authored_model = getattr(session, "authored_model", None)
+    if authored_model is not None:
+        emit_cell = authored_model.periodic
 
     lines: List[str] = [
         "data_biology_mm",

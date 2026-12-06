@@ -834,10 +834,15 @@ def write_pdb_topology(
     bfactors: Optional[Sequence[float]] = None,
     units: str = "nm",
     title: str = "BIOLOGY-MM OPEN-SCIENCE TOPOLOGY",
+    *,
+    bonds: Optional[Sequence[Tuple[int, int]]] = None,
+    record_types: Optional[Sequence[str]] = None,
 ) -> str:
-    """Format a standard PDB topology string paired with `.dcd`/`.xtc` trajectories."""
+    """Format PDB coordinates and zero-based bonds with unique names per residue."""
     pos_ang = _to_nm(positions, units) * 10.0
     n = int(pos_ang.shape[0])
+    if n > 99999:
+        raise ValueError("PDB export supports up to 99999 atoms (five-column atom serials)")
     lines: List[str] = [f"TITLE     {title[:70]}"]
 
     box_nm = _normalize_box_matrix(box, units=units)
@@ -850,20 +855,64 @@ def write_pdb_topology(
             f"CRYST1{la:9.3f}{lb:9.3f}{lc:9.3f}{alpha:7.2f}{beta:7.2f}{gamma:7.2f} P 1           1"
         )
 
+    atoms = []
+    reserved = {}
     for i in range(n):
-        elem = str(elements[i]).strip()[:2] if elements is not None and i < len(elements) else "C"
-        aname = str(atom_names[i]).strip()[:4] if atom_names is not None and i < len(atom_names) else elem
+        elem = str(elements[i]).strip()[:2].capitalize() if elements is not None and i < len(elements) else "C"
+        aname = str(atom_names[i]).strip()[:4] if atom_names is not None and i < len(atom_names) else ""
         rname = str(residue_names[i]).strip()[:3] if residue_names is not None and i < len(residue_names) else "MOL"
-        rid = int(residue_ids[i]) if residue_ids is not None and i < len(residue_ids) else 1
+        rid = int(residue_ids[i]) if residue_ids is not None and i < len(residue_ids) else 1 + i // 999
         chain = str(chain_ids[i]).strip()[:1] if chain_ids is not None and i < len(chain_ids) else "A"
+        if rid < -999 or rid > 9999:
+            raise ValueError("PDB residue number does not fit in four columns")
+        key = (chain, rid)
+        reserved.setdefault(key, set()).add(aname.upper())
+        atoms.append((elem, aname, rname, rid, chain))
+
+    used = {}
+    next_number = {}
+    for i, (elem, aname, rname, rid, chain) in enumerate(atoms):
+        key = (chain, rid)
+        names = used.setdefault(key, set())
+        if not aname or aname.upper() in names:
+            counter_key = (key, elem)
+            number = next_number.get(counter_key, 1)
+            while True:
+                if number < 10 ** (4 - len(elem)):
+                    aname = f"{elem}{number}"
+                elif number <= 99999:
+                    # Four alphanumeric columns also accommodate a large single residue.
+                    aname = np.base_repr(number, base=36).rjust(4, "0")
+                else:
+                    raise ValueError("PDB residue contains too many atoms for unique names")
+                number += 1
+                if aname.upper() not in names and aname.upper() not in reserved[key]:
+                    break
+            next_number[counter_key] = number
+        names.add(aname.upper())
         bfac = float(bfactors[i]) if bfactors is not None and i < len(bfactors) else 0.0
-        serial = (i + 1) % 100000
-        rid_mod = rid % 10000
-        aname_fmt = f" {aname:<3s}" if len(aname) < 4 else f"{aname:4s}"
+        record = "ATOM  "
+        if record_types is not None and i < len(record_types) and record_types[i] == "HETATM":
+            record = "HETATM"
+        two_letter_prefix = len(elem) == 2 and aname[:2].lower() == elem.lower()
+        left_aligned = len(aname) == 4 or aname[0].isdigit() or two_letter_prefix
+        aname_fmt = f"{aname:<4s}" if left_aligned else f" {aname:<3s}"
         x, y, z = float(pos_ang[i, 0]), float(pos_ang[i, 1]), float(pos_ang[i, 2])
         lines.append(
-            f"ATOM  {serial:5d} {aname_fmt:4s} {rname:>3s} {chain:1s}{rid_mod:4d}    "
+            f"{record}{i+1:5d} {aname_fmt} {rname:>3s} {chain:1s}{rid:4d}    "
             f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00{bfac:6.2f}          {elem:>2s}  "
         )
+    if bonds is not None:
+        adjacency = {}
+        for i, j in bonds:
+            if not (0 <= i < n and 0 <= j < n) or i == j:
+                raise ValueError("PDB bond references invalid atom indices")
+            adjacency.setdefault(i, set()).add(j)
+            adjacency.setdefault(j, set()).add(i)
+        for i, neighbors in sorted(adjacency.items()):
+            ordered = sorted(neighbors)
+            for start in range(0, len(ordered), 4):
+                serials = "".join(f"{j+1:5d}" for j in ordered[start:start + 4])
+                lines.append(f"CONECT{i+1:5d}{serials}")
     lines.append("END")
     return "\n".join(lines) + "\n"

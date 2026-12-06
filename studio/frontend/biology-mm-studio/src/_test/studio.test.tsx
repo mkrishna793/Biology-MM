@@ -263,6 +263,10 @@ describe('Biology-MM Studio Native Mol* UI & Store', () => {
       if (url === '/api/capabilities') return jsonResponse(MOCK_CAPABILITIES);
       if (url === '/api/presets') return jsonResponse(MOCK_PRESETS);
 
+      if (url.startsWith('/api/sessions/upload?') && method === 'POST') {
+        return jsonResponse({ session_id: 'sess-upload', num_atoms: 2, num_bonds: 1 });
+      }
+
       if (url === '/api/sessions' && method === 'POST') {
         const parsed = bodyStr ? (JSON.parse(bodyStr) as { preset_id: string }) : { preset_id: currentPreset };
         currentPreset = parsed.preset_id;
@@ -380,6 +384,25 @@ describe('Biology-MM Studio Native Mol* UI & Store', () => {
     expect(snap.wideCodeEditorOpen).toBe(true);
 
     store.dispose();
+  });
+
+  it('uses the upload model timestep default unless the caller supplies a timestep', async () => {
+    const store = getOrCreateBiologyMmStudioStore(createMockPluginWithStructure() as any);
+    const topology = new File(['topology'], 'model.parm7');
+    const restart = new File(['restart'], 'model.rst7');
+    const structure = new File(['structure'], 'model.pdb');
+
+    try {
+      expect(await store.uploadStructureFile(topology, undefined, [restart])).toBe(true);
+      expect(await store.uploadStructureFile(structure)).toBe(true);
+      expect(await store.uploadStructureFile(topology, { dt: 0.001 }, [restart])).toBe(true);
+      const uploads = fetchCalls.filter(({ url }) => url.startsWith('/api/sessions/upload?'))
+        .map(({ url }) => new URL(url, 'http://localhost').searchParams);
+      expect(uploads.map((query) => query.get('mode'))).toEqual(['authored_amber', 'metal_verlet', 'authored_amber']);
+      expect(uploads.map((query) => query.get('dt'))).toEqual([null, null, '0.001']);
+    } finally {
+      store.dispose();
+    }
   });
 
   it('renders native Mol* CollapsableControls panels cleanly via PluginReactContext', async () => {

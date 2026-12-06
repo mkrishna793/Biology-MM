@@ -38,11 +38,12 @@ The reciprocal potential is interpolated back with the same stencil, so
   two; pass `grid=(Nx,Ny,Nz)` to control accuracy/cost explicitly. Accuracy is
   controlled by `alpha`, `rcut`, `grid`, and `order`; this module makes no claim
   of broad validation.
-* The PME grid, FFTW plans, spline stencils, linked-cell arrays, and input
-  scratch buffers are mutable state inside `PMEPlan`. A plan is reusable for
+* The PME grid, FFTW plans, linked-cell arrays, and input scratch buffers
+  are mutable state inside `PMEPlan`. A plan is reusable for
   repeated evaluations with the same atom count and box; every warm evaluation
   reuses that state and does not allocate. A plan is **not** thread-safe and
-  must not be used concurrently.
+  must not be used concurrently. The same particle-local stencil is generated
+  during charge spreading and force gathering with no per-particle cache.
 * Coordinates may lie outside the primary cell; minimum-image distances and
   periodic stencils are used throughout.
 """
@@ -234,9 +235,6 @@ struct PMEPlan{P, B, FP, IFP}
     sxbuf::Matrix{Float64}
     sqbuf::Vector{Float64}
     sfbuf::Matrix{Float64}
-    nodes::Array{Int,3}
-    weights::Array{Float64,3}
-    dweights::Array{Float64,3}
     xbuf::Matrix{Float64}
     qqbuf::Vector{Float64}
 end
@@ -292,9 +290,6 @@ function PMEPlan(q::AbstractMatrix, box; alpha::Real, rcut::Real,
     sqbuf = Vector{Float64}(undef, N)
     sfbuf = Matrix{Float64}(undef, 3, N)
 
-    nodes = Array{Int,3}(undef, P, 3, N)
-    weights = Array{Float64,3}(undef, P, 3, N)
-    dweights = Array{Float64,3}(undef, P, 3, N)
     xbuf = Matrix{Float64}(undef, 3, N)
     qqbuf = Vector{Float64}(undef, N)
     half_min_w2 = (0.5 * min_w)^2
@@ -303,7 +298,7 @@ function PMEPlan(q::AbstractMatrix, box; alpha::Real, rcut::Real,
         N, pbox.box, pbox.H, pbox.Hinv, pbox.widths, pbox.hinv_norms, half_min_w2,
         pbox.is_triclinic, V, a, rc, p, dims, P, influence, work_real, work_k,
         rfftplan, brfftplan, nc, cell_pairs, cell_counts, cell_offsets, cell_id,
-        perm, sxbuf, sqbuf, sfbuf, nodes, weights, dweights, xbuf, qqbuf)
+        perm, sxbuf, sqbuf, sfbuf, xbuf, qqbuf)
 end
 
 function _grid_dims(grid, lengths::NTuple{3,Float64}, alpha::Float64, order::Int)
@@ -549,36 +544,29 @@ end
     return (e6, e5, e4, e3, e2, e1), (-d5, d5 - d4, d4 - d3, d3 - d2, d2 - d1, d1)
 end
 
-function _prepare_stencils!(plan::PMEPlan{P}, x::AbstractMatrix) where {P}
+@inline function _axis_stencil(::Val{P}, s::Float64, n::Int) where {P}
+    u = s * n
+    uf = floor(u)
+    t = u - uf
+    first_node = mod(unsafe_trunc(Int, uf) - P ÷ 2 + 1, n) + 1
+    nodes = ntuple(Val(P)) do k
+        node = first_node + k - 1
+        node <= n ? node : node - n
+    end
+    weights, derivatives = P == 4 ? _bspline_p4(t) : _bspline_p6(t)
+    return nodes, weights, ntuple(k -> derivatives[k] * n, Val(P))
+end
+
+@inline function _particle_stencil(plan::PMEPlan{P}, x::AbstractMatrix, i::Int) where {P}
     Hinv = plan.Hinv
-    dims = plan.dims
-    n1, n2, n3 = dims
-    nodes = plan.nodes
-    weights = plan.weights
-    dweights = plan.dweights
-    @inbounds for i in 1:plan.N
-        x1 = x[1, i]; x2 = x[2, i]; x3 = x[3, i]
+    x1, x2, x3 = @inbounds x[1, i], x[2, i], x[3, i]
+    n1, n2, n3 = plan.dims
+    @inbounds begin
         s1 = Hinv[1, 1] * x1 + Hinv[1, 2] * x2 + Hinv[1, 3] * x3
         s2 = Hinv[2, 1] * x1 + Hinv[2, 2] * x2 + Hinv[2, 3] * x3
         s3 = Hinv[3, 1] * x1 + Hinv[3, 2] * x2 + Hinv[3, 3] * x3
-        for d in 1:3
-            sd = d == 1 ? s1 : (d == 2 ? s2 : s3)
-            nd = d == 1 ? n1 : (d == 2 ? n2 : n3)
-            u = sd * nd
-            uf = floor(u)
-            f = unsafe_trunc(Int, uf)
-            t = u - uf
-            node_idx = mod(f - P ÷ 2 + 1, nd) + 1
-            ws, dws = P == 4 ? _bspline_p4(t) : _bspline_p6(t)
-            for k in 1:P
-                nodes[k, d, i] = node_idx
-                weights[k, d, i] = ws[k]
-                dweights[k, d, i] = dws[k] * nd
-                node_idx = node_idx == nd ? 1 : node_idx + 1
-            end
-        end
     end
-    return nothing
+    return _axis_stencil(Val(P), s1, n1), _axis_stencil(Val(P), s2, n2), _axis_stencil(Val(P), s3, n3)
 end
 
 function _rebuild_sorted_cells!(plan::PMEPlan, x::AbstractMatrix, qq::AbstractVector{Float64})
@@ -646,26 +634,25 @@ function _rebuild_sorted_cells!(plan::PMEPlan, x::AbstractMatrix, qq::AbstractVe
     return nothing
 end
 
-function _reciprocal_potential!(plan::PMEPlan{P}, qq::AbstractVector{Float64},
+function _reciprocal_potential!(plan::PMEPlan{P}, x::AbstractMatrix, qq::AbstractVector{Float64},
                                 G::Union{Nothing,AbstractMatrix{Float64}}) where {P}
     work_real = plan.work_real
     work_k = plan.work_k
     fill!(work_real, 0.0)
 
-    nodes = plan.nodes
-    weights = plan.weights
     @inbounds for i in 1:plan.N
         qi = qq[i]
         qi == 0.0 && continue
+        (nx, wx, _), (ny, wy, _), (nz, wz, _) = _particle_stencil(plan, x, i)
         if P == 4
-            n1_1 = nodes[1, 1, i]; n1_2 = nodes[2, 1, i]; n1_3 = nodes[3, 1, i]; n1_4 = nodes[4, 1, i]
-            w1_1 = weights[1, 1, i]; w1_2 = weights[2, 1, i]; w1_3 = weights[3, 1, i]; w1_4 = weights[4, 1, i]
+            n1_1, n1_2, n1_3, n1_4 = nx
+            w1_1, w1_2, w1_3, w1_4 = wx
             for k3 in 1:4
-                n3 = nodes[k3, 3, i]
-                q3 = qi * weights[k3, 3, i]
+                n3 = nz[k3]
+                q3 = qi * wz[k3]
                 for k2 in 1:4
-                    n2 = nodes[k2, 2, i]
-                    q23 = q3 * weights[k2, 2, i]
+                    n2 = ny[k2]
+                    q23 = q3 * wy[k2]
                     work_real[n1_1, n2, n3] += q23 * w1_1
                     work_real[n1_2, n2, n3] += q23 * w1_2
                     work_real[n1_3, n2, n3] += q23 * w1_3
@@ -674,13 +661,13 @@ function _reciprocal_potential!(plan::PMEPlan{P}, qq::AbstractVector{Float64},
             end
         else
             for k3 in 1:P
-                n3 = nodes[k3, 3, i]
-                q3 = qi * weights[k3, 3, i]
+                n3 = nz[k3]
+                q3 = qi * wz[k3]
                 for k2 in 1:P
-                    n2 = nodes[k2, 2, i]
-                    q23 = q3 * weights[k2, 2, i]
+                    n2 = ny[k2]
+                    q23 = q3 * wy[k2]
                     for k1 in 1:P
-                        work_real[nodes[k1, 1, i], n2, n3] += q23 * weights[k1, 1, i]
+                        work_real[nx[k1], n2, n3] += q23 * wx[k1]
                     end
                 end
             end
@@ -1023,29 +1010,26 @@ function _pme_core!(F, grad, G, plan::PMEPlan{P}, q::AbstractMatrix,
     V = plan.volume
     is_triclinic = plan.is_triclinic
 
-    _prepare_stencils!(plan, x)
-    _reciprocal_potential!(plan, qq, G)
+    _reciprocal_potential!(plan, x, qq, G)
     work_real = plan.work_real
-    nodes = plan.nodes
-    weights = plan.weights
-    dweights = plan.dweights
 
     # Reciprocal energy, forces, and charge gradient.
     U = 0.0
     @inbounds for i in 1:N
+        (nx, wx, dwx), (ny, wy, dwy), (nz, wz, dwz) = _particle_stencil(plan, x, i)
         phi = 0.0
         g1 = 0.0
         g2 = 0.0
         g3 = 0.0
         if P == 4
-            n1_1 = nodes[1, 1, i]; n1_2 = nodes[2, 1, i]; n1_3 = nodes[3, 1, i]; n1_4 = nodes[4, 1, i]
-            w1_1 = weights[1, 1, i]; w1_2 = weights[2, 1, i]; w1_3 = weights[3, 1, i]; w1_4 = weights[4, 1, i]
-            dw1_1 = dweights[1, 1, i]; dw1_2 = dweights[2, 1, i]; dw1_3 = dweights[3, 1, i]; dw1_4 = dweights[4, 1, i]
+            n1_1, n1_2, n1_3, n1_4 = nx
+            w1_1, w1_2, w1_3, w1_4 = wx
+            dw1_1, dw1_2, dw1_3, dw1_4 = dwx
             for k3 in 1:4
-                n3 = nodes[k3, 3, i]; w3 = weights[k3, 3, i]; dw3 = dweights[k3, 3, i]
+                n3 = nz[k3]; w3 = wz[k3]; dw3 = dwz[k3]
                 p2 = 0.0; g1_2 = 0.0; g2_2 = 0.0
                 for k2 in 1:4
-                    n2 = nodes[k2, 2, i]; w2 = weights[k2, 2, i]; dw2 = dweights[k2, 2, i]
+                    n2 = ny[k2]; w2 = wy[k2]; dw2 = dwy[k2]
                     v1 = work_real[n1_1, n2, n3]
                     v2 = work_real[n1_2, n2, n3]
                     v3 = work_real[n1_3, n2, n3]
@@ -1067,16 +1051,16 @@ function _pme_core!(F, grad, G, plan::PMEPlan{P}, q::AbstractMatrix,
             end
         else
             for k3 in 1:P
-                n3 = nodes[k3, 3, i]; w3 = weights[k3, 3, i]; dw3 = dweights[k3, 3, i]
+                n3 = nz[k3]; w3 = wz[k3]; dw3 = dwz[k3]
                 p2 = 0.0; g1_2 = 0.0; g2_2 = 0.0
                 for k2 in 1:P
-                    n2 = nodes[k2, 2, i]; w2 = weights[k2, 2, i]; dw2 = dweights[k2, 2, i]
+                    n2 = ny[k2]; w2 = wy[k2]; dw2 = dwy[k2]
                     s0 = 0.0; sd1 = 0.0
                     for k1 in 1:P
-                        v = work_real[nodes[k1, 1, i], n2, n3]
-                        s0 += v * weights[k1, 1, i]
+                        v = work_real[nx[k1], n2, n3]
+                        s0 += v * wx[k1]
                         if F !== nothing
-                            sd1 += v * dweights[k1, 1, i]
+                            sd1 += v * dwx[k1]
                         end
                     end
                     p2 += s0 * w2

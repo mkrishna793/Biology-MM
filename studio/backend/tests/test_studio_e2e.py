@@ -48,7 +48,10 @@ def test_rest_workflow_across_presets_and_exports(client: TestClient) -> None:
     assert caps.status_code == 200
     caps_data = caps.json()
     assert caps_data["supports_mvsx"] is True
-    assert len(caps_data["channels"]) == 6
+    assert set(caps_data["channels"]) == {
+        "force-magnitude", "kinetic-temp", "charge-potential", "bond-order",
+        "atomic-stress", "ternary-state", "multiscale-zone",
+    }
     assert len(caps_data["palettes"]) == 6
 
     presets_resp = client.get("/api/presets")

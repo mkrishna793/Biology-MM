@@ -22,7 +22,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.special import logsumexp
+from scipy.optimize import brentq
+from scipy.special import expit, exprel, logsumexp
 
 COULOMB_KJ_NM_MOL_E2: float = 138.935458
 
@@ -292,6 +293,16 @@ def estimate_fep(delta_u: np.ndarray, beta: float = 1.0) -> Dict[str, float]:
     return {"delta_F": df, "se": se, "effective_sample_size": ess}
 
 
+def _scaled_work_difference(a, b, beta: float):
+    """Compute beta * (a - b), including ranges wider than a float."""
+    with np.errstate(over="ignore"):
+        difference = np.subtract(a, b)
+        scaled = beta * difference
+        if beta < 1.0 and np.any(np.isinf(difference)):
+            scaled = np.where(np.isinf(difference), beta * a - beta * b, scaled)
+    return scaled
+
+
 def estimate_bar(
     w_fwd: np.ndarray,
     w_rev: np.ndarray,
@@ -305,44 +316,122 @@ def estimate_bar(
     ----------
     w_fwd : array of `U_1(x) - U_0(x)` sampled in state 0
     w_rev : array of `U_0(x) - U_1(x)` sampled in state 1
+    tol : absolute root tolerance in reduced work units, or as a fraction of
+        the work range if the entire reduced work range is less than one
+
+    BAR equates the sums of the two acceptance probabilities, with
+    `log(n_forward / n_reverse)` added to the forward Fermi argument and
+    subtracted from the reverse argument. An unrepresentably large standard
+    error is returned as infinity.
     """
-    wf = float(beta) * np.asarray(w_fwd, dtype=np.float64).reshape(-1)
-    wr = float(beta) * np.asarray(w_rev, dtype=np.float64).reshape(-1)
+    beta = float(beta)
+    if not math.isfinite(beta) or beta <= 0.0:
+        raise ValueError("beta must be positive and finite")
+    if not math.isfinite(tol) or tol <= 0.0 or max_iter < 1:
+        raise ValueError("tol must be positive and finite and max_iter must be positive")
+    wf = np.asarray(w_fwd, dtype=np.float64).reshape(-1)
+    wr = np.asarray(w_rev, dtype=np.float64).reshape(-1)
     nf, nr = wf.size, wr.size
     if nf == 0 or nr == 0:
         raise ValueError("w_fwd and w_rev must be non-empty")
+    if not (np.isfinite(wf).all() and np.isfinite(wr).all()):
+        raise ValueError("work samples must be finite")
 
-    log_ratio = math.log(nf / nr)
-    # Initial guess from midpoint of forward/reverse FEP
-    df_f = float(-(logsumexp(-wf) - math.log(nf)))
-    df_r = float(logsumexp(-wr) - math.log(nr))
-    f_curr = 0.5 * (df_f + df_r)
+    # Complement the reverse probabilities. The score then asks for nr
+    # occupied samples among thresholds t = [wf, -wr], with common logit
+    # beta * (delta_F - t) - log_ratio.
+    log_ratio = math.log(nf) - math.log(nr)
+    thresholds = np.concatenate((wf, -wr))
+    work_min, work_max = float(thresholds.min()), float(thresholds.max())
+    if work_min == work_max:
+        return {"delta_F": work_min, "se": 0.0, "overlap": 1.0}
 
-    for _ in range(max_iter):
-        # Fermi function f(x) = 1 / (1 + exp(x))
-        a_f = wf - f_curr - log_ratio
-        a_r = wr + f_curr + log_ratio
-        # Numerically stable logsumexp of Fermi terms: -log(1 + exp(a)) = -logaddexp(0, a)
-        log_num = float(logsumexp(-np.logaddexp(0.0, a_r)) - math.log(nr))
-        log_den = float(logsumexp(-np.logaddexp(0.0, a_f)) - math.log(nf))
-        f_new = f_curr + (log_num - log_den)
-        if abs(f_new - f_curr) < tol:
-            f_curr = f_new
-            break
-        f_curr = f_new
+    reduced_range = _scaled_work_difference(work_max, work_min, beta)
+    if reduced_range < 1.0:
+        # Near the common occupancy p0, subtract it analytically and
+        # divide the score by the reduced range. Solve in fractions of
+        # the energy range to retain resolution even for very small beta.
+        work_range = work_max - work_min
+        work_multiplier = 1.0
+        if math.isinf(work_range):
+            work_range = 0.5 * work_max - 0.5 * work_min
+            work_multiplier = 2.0
+        coordinates = (thresholds / work_multiplier - work_min / work_multiplier) / work_range
+        p0 = nr / (nf + nr)
 
-    # Asymptotic variance & phase-space overlap scalar
-    p_f = 1.0 / (1.0 + np.exp(np.clip(wf - f_curr - log_ratio, -500.0, 500.0)))
-    p_r = 1.0 / (1.0 + np.exp(np.clip(wr + f_curr + log_ratio, -500.0, 500.0)))
-    overlap = float(np.mean(p_f) + np.mean(p_r))
-    # Shirts & Pande (2005) asymptotic variance
-    mean_pf_1mpf = float(np.mean(p_f * (1.0 - p_f)))
-    mean_pr_1mpr = float(np.mean(p_r * (1.0 - p_r)))
-    denom_info = nf * mean_pf_1mpf + nr * mean_pr_1mpr
-    var_f = max((1.0 / max(denom_info, 1e-18)) - (1.0 / nf + 1.0 / nr), 0.0)
+        def deviations(fraction: float) -> np.ndarray:
+            d = fraction - coordinates
+            z = reduced_range * d
+            return d * exprel(z) / (1.0 + p0 * np.expm1(z))
+
+        fraction = brentq(lambda f: float(deviations(f).sum()), 0.0, 1.0,
+                          xtol=tol, maxiter=max_iter)
+        logit = reduced_range * (fraction - coordinates) - log_ratio
+        p, q = expit(logit), expit(-logit)
+        info = float(np.dot(p, q))
+        common_info = nf * p0  # (nf + nr) * p0 * (1 - p0)
+        # At the root, common_info - info = sum((p - p0)^2). Evaluate
+        # those deviations directly so the difference keeps its precision.
+        se_scale = p0 * (1.0 - p0) * float(np.linalg.norm(deviations(fraction)))
+        se = (work_multiplier * se_scale / math.sqrt(common_info * info)) * work_range
+        return {
+            "delta_F": (1.0 - fraction) * work_min + fraction * work_max,
+            "se": se,
+            "overlap": float(p[:nf].mean() + q[nf:].mean()),
+        }
+
+    # Move the nr lowest thresholds to the other side as unoccupied
+    # probabilities so a nearly saturated score compares the Fermi tails.
+    thresholds.partition((nr - 1, nr))
+    lo, hi = thresholds[nr - 1 : nr + 1]
+    center = float(0.5 * lo + 0.5 * hi)
+    half_gap = 0.5 * _scaled_work_difference(hi, lo, beta)
+    if math.isinf(half_gap):
+        half_gap = _scaled_work_difference(0.5 * hi, 0.5 * lo, beta)
+    lower = _scaled_work_difference(lo, thresholds[:nr], beta)
+    upper = _scaled_work_difference(thresholds[nr:], hi, beta)
+
+    def balance(x: float) -> float:
+        # x = beta * (delta_F - center) - log_ratio. Factor out the
+        # common exp(-half_gap) before comparing the two Fermi tail sums.
+        with np.errstate(over="ignore"):
+            upper_log = logsumexp(-upper - np.logaddexp(0.0, x - half_gap - upper))
+            lower_log = logsumexp(-lower - np.logaddexp(0.0, -x - half_gap - lower))
+        return float(2.0 * x + (upper_log - lower_log))
+
+    # At either endpoint, the nearest term on the winning side exceeds
+    # the sum on the losing side, even if every losing term is a nearest term.
+    radius = math.log(2.0 * (nf + nr))
+    x = brentq(balance, -radius, radius, xtol=tol, maxiter=max_iter)
+    offset = x + log_ratio
+    correction = offset / beta
+    if math.isfinite(correction):
+        delta_f = center + correction
+    else:
+        # A tiny beta can overflow the correction even when cancellation
+        # with the work center leaves a representable answer.
+        delta_f = (beta * center + offset) / beta
+
+    # Use the same centered logits for overlap and the information term.
+    def logit(t):
+        left = half_gap + _scaled_work_difference(lo, t, beta)
+        right = -half_gap - _scaled_work_difference(t, hi, beta)
+        return x + np.where(t <= lo, left, right)
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        f_logit, r_logit = logit(wf), -logit(-wr)
+    overlap = float(expit(f_logit).mean() + expit(r_logit).mean())
+    logits = np.concatenate((f_logit, r_logit))
+    log_info = float(logsumexp(-np.logaddexp(0.0, logits) - np.logaddexp(0.0, -logits)))
+    variance_offset = min(math.exp(log_info) * (1.0 / nf + 1.0 / nr), 1.0)
+    se = 0.0
+    if variance_offset < 1.0:
+        log_se = 0.5 * (math.log1p(-variance_offset) - log_info) - math.log(beta)
+        with np.errstate(over="ignore"):
+            se = float(np.exp(log_se))
     return {
-        "delta_F": f_curr / float(beta),
-        "se": math.sqrt(var_f) / float(beta),
+        "delta_F": delta_f,
+        "se": se,
         "overlap": overlap,
     }
 

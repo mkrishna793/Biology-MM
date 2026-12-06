@@ -36,6 +36,7 @@ const CHANNEL_LABELS: Record<PhysicsChannelName, string> = {
   'bond-order': 'Bond Order',
   'atomic-stress': 'Atomic Stress',
   'ternary-state': 'Ternary State',
+  'multiscale-zone': 'Multiscale Zone',
 };
 
 const PALETTE_OPTIONS: ReadonlyArray<{ value: PaletteName; label: string }> = [

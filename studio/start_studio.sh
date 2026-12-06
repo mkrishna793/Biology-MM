@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BACKEND_DIR="$SCRIPT_DIR/backend"
-FRONTEND_DIR="$SCRIPT_DIR/frontend/biology-mm-studio"
+FRONTEND_BUILDER="$SCRIPT_DIR/frontend/build-workbench.sh"
 
 export PYTHONPATH="$REPO_ROOT/python:$BACKEND_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
@@ -66,15 +66,10 @@ if [[ "$DEV_MODE" -eq 1 ]]; then
   "$UVICORN_BIN" trium_studio.app:app --host "$HOST" --port "$PORT" &
   PIDS+=("$!")
 
-  if command -v pnpm &>/dev/null; then
-    (
-      cd "$FRONTEND_DIR"
-      exec pnpm run dev
-    ) &
-    PIDS+=("$!")
-  fi
+  STUDIO_API_PORT="$PORT" "$FRONTEND_BUILDER" --dev &
+  PIDS+=("$!")
 
-  wait
+  wait "${PIDS[1]}"
 else
   echo "[Biology-MM Studio] Starting server at http://$HOST:$PORT ..."
   "$UVICORN_BIN" trium_studio.app:app --host "$HOST" --port "$PORT" &

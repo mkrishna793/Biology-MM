@@ -19,10 +19,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -74,6 +76,7 @@ struct alignas(4) MatvecUniforms {
 
 struct alignas(4) ReduceUniforms {
     uint32_t n_atoms;
+    uint32_t n_nb_energies;
     uint32_t compute_virial;
     uint32_t has_bonded;
     uint32_t compute_ke;
@@ -97,7 +100,7 @@ struct Float2 {
 static_assert(sizeof(Float4) == 16, "Float4 must be 16 bytes");
 static_assert(sizeof(Float2) == 8, "Float2 must be 8 bytes");
 static_assert(sizeof(VerletUniforms) == 42 * 4, "VerletUniforms layout mismatch");
-static_assert(sizeof(ReduceUniforms) == 16, "ReduceUniforms layout mismatch");
+static_assert(sizeof(ReduceUniforms) == 20, "ReduceUniforms layout mismatch");
 static_assert(sizeof(IntegratorUniforms) == 16, "IntegratorUniforms layout mismatch");
 
 static const char* METAL_SHADER_SOURCE = R"(
@@ -144,6 +147,7 @@ struct MatvecUniforms {
 
 struct ReduceUniforms {
     uint n_atoms;
+    uint n_nb_energies;
     uint compute_virial;
     uint has_bonded;
     uint compute_ke;
@@ -230,6 +234,35 @@ inline bool is_pair_excluded(
     return false;
 }
 
+inline float2 lj_energy_force(float sigma, float epsilon, float r, float inv_r,
+                              float inv_r2, constant VerletUniforms& u) {
+    const float sigma2 = sigma * sigma;
+    const float s2 = sigma2 * inv_r2;
+    const float s6 = s2 * s2 * s2;
+    const float s12 = s6 * s6;
+    const float s2c = sigma2 * u.inv_rc2;
+    const float s6c = s2c * s2c * s2c;
+    const float s12c = s6c * s6c;
+
+    float energy = 4.0f * epsilon * ((s12 - s6) - (s12c - s6c));
+    float force_coeff = 24.0f * epsilon * (2.0f * s12 - s6) * inv_r2;
+    if (u.use_lfs != 0u) {
+        const float dcut = 24.0f * epsilon * (s6c - 2.0f * s12c) * u.inv_rc;
+        energy -= dcut * (r - u.rcut);
+        force_coeff += dcut * inv_r;
+    }
+    return float2(energy, force_coeff);
+}
+
+inline float3 fractional_displacement(float3 dr, constant VerletUniforms& u) {
+    if (u.is_triclinic == 0u) {
+        return dr * float3(u.inv_L0, u.inv_L1, u.inv_L2);
+    }
+    return float3(u.Hinv[0] * dr.x + u.Hinv[3] * dr.y + u.Hinv[6] * dr.z,
+                  u.Hinv[1] * dr.x + u.Hinv[4] * dr.y + u.Hinv[7] * dr.z,
+                  u.Hinv[2] * dr.x + u.Hinv[5] * dr.y + u.Hinv[8] * dr.z);
+}
+
 inline void eval_pair_force_tile(
     float4 pos_a, float2 se_a, uint orig_a,
     float4 pos_b, float2 se_b, uint orig_b,
@@ -238,38 +271,37 @@ inline void eval_pair_force_tile(
     device const ulong* excl_keys,
     uint n_excl,
     thread float3& force_a,
-    thread float& u_accum
+    thread float& u_accum,
+    thread float3* cell_gradient
 ) {
     if (orig_a == orig_b) return;
     if (is_pair_excluded(orig_a, orig_b, excl_keys, n_excl)) return;
 
     float3 dr0 = pos_a.xyz - pos_b.xyz;
     float3 dr = mic_disp(dr0.x, dr0.y, dr0.z, u);
-    float r2 = dot(dr, dr);
-    if (r2 >= u.rc2 || r2 < 1e-12f) return;
+    const float r2 = dr.x * dr.x + dr.y * dr.y + dr.z * dr.z;
+    if (r2 >= u.rc2 || r2 < 1e-24f) return;
 
-    float r = sqrt(r2);
-    float inv_r = 1.0f / r;
-    float inv_r2 = inv_r * inv_r;
+    const float inv_r = rsqrt(r2);
+    const float r = r2 * inv_r;
+    const float inv_r2 = inv_r * inv_r;
     float f_scalar = 0.0f;
 
     // Lennard-Jones 12-6
     if (u.do_lj != 0u) {
         float sigma_ij = se_a.x + se_b.x;
         float eps_ij = se_a.y * se_b.y;
-        if (eps_ij > 0.0f) {
-            float s2 = sigma_ij * sigma_ij * inv_r2;
-            float s6 = s2 * s2 * s2;
-            float s12 = s6 * s6;
-            f_scalar += 24.0f * eps_ij * (2.0f * s12 - s6) * inv_r2;
-            u_accum += 4.0f * eps_ij * (s12 - s6);
+        if (eps_ij > 0.0f && sigma_ij > 0.0f) {
+            const float2 lj = lj_energy_force(sigma_ij, eps_ij, r, inv_r, inv_r2, u);
+            u_accum += lj.x;
+            f_scalar += lj.y;
         }
     }
 
     // Damped Shifted Force Coulomb
     if (u.do_coul != 0u) {
-        float qq = pos_a.w * pos_b.w * u.coulomb_prefactor;
-        if (abs(qq) > 1e-8f) {
+        const float qq = (u.coulomb_prefactor * pos_a.w) * pos_b.w;
+        if (qq != 0.0f) {
             const int tidx = clamp((int)(r2 * u.inv_du), 0, 511);
             const float dt = r2 - ((float)tidx + 0.5f) * u.du;
             const float4 c = dsf_table[tidx];
@@ -282,7 +314,14 @@ inline void eval_pair_force_tile(
         }
     }
 
-    force_a += dr * f_scalar;
+    const float3 force = dr * f_scalar;
+    force_a += force;
+    if (u.compute_virial != 0u) {
+        const float3 frac = fractional_displacement(dr, u);
+        cell_gradient[0] -= force * frac.x;
+        cell_gradient[1] -= force * frac.y;
+        cell_gradient[2] -= force * frac.z;
+    }
 }
 
 kernel void lj_dsf_tile_kernel(
@@ -294,14 +333,21 @@ kernel void lj_dsf_tile_kernel(
     device const float4*      dsf_table    [[buffer(5)]],
     constant VerletUniforms&  u            [[buffer(6)]],
     device atomic_float*      f_atomic     [[buffer(7)]],
-    device atomic_float*      energy_accum [[buffer(8)]],
-    device atomic_float*      vir_accum    [[buffer(9)]],
+    device float*             tile_energy  [[buffer(8)]],
+    device float*             tile_virial  [[buffer(9)]],
     device const int*         m2a          [[buffer(10)]],
     device const ulong*       excl_keys    [[buffer(11)]],
     constant uint&            n_excl       [[buffer(12)]],
-    uint                      tp_idx       [[threadgroup_position_in_grid]],
-    uint                      tid          [[thread_index_in_threadgroup]]
+    constant uint&            n_tiles      [[buffer(13)]],
+    uint2                     tile_group   [[threadgroup_position_in_grid]],
+    uint                      tid          [[thread_index_in_threadgroup]],
+    uint                      simd_lane    [[thread_index_in_simdgroup]],
+    uint                      simd_id      [[simdgroup_index_in_threadgroup]],
+    uint                      num_simds    [[simdgroups_per_threadgroup]]
 ) {
+    // Large lists exceed a portable one-dimensional dispatch width.
+    const uint tp_idx = tile_group.x + 32768u * tile_group.y;
+    if (tp_idx >= n_tiles) return;
     int2 tp = tile_pairs[tp_idx];
     int ti = tp.x;
     int tj = tp.y;
@@ -351,6 +397,7 @@ kernel void lj_dsf_tile_kernel(
 
     float3 my_f = float3(0.0f);
     float my_u = 0.0f;
+    float3 my_g[3] = {float3(0.0f), float3(0.0f), float3(0.0f)};
 
     if (ti == tj) {
         if ((int)tid < count_i) {
@@ -359,7 +406,7 @@ kernel void lj_dsf_tile_kernel(
             uint orig_a  = sh_orig_i[tid];
             for (int k = 0; k < count_i; ++k) {
                 if (k != (int)tid) {
-                    eval_pair_force_tile(pos_a, se_a, orig_a, sh_pos_i[k], sh_se_i[k], sh_orig_i[k], u, dsf_table, excl_keys, n_excl, my_f, my_u);
+                    eval_pair_force_tile(pos_a, se_a, orig_a, sh_pos_i[k], sh_se_i[k], sh_orig_i[k], u, dsf_table, excl_keys, n_excl, my_f, my_u, my_g);
                 }
             }
             int atom_a = start_i + tid;
@@ -374,7 +421,7 @@ kernel void lj_dsf_tile_kernel(
                 float2 se_a  = sh_se_i[tid];
                 uint orig_a  = sh_orig_i[tid];
                 for (int k = 0; k < count_j; ++k) {
-                    eval_pair_force_tile(pos_a, se_a, orig_a, sh_pos_j[k], sh_se_j[k], sh_orig_j[k], u, dsf_table, excl_keys, n_excl, my_f, my_u);
+                    eval_pair_force_tile(pos_a, se_a, orig_a, sh_pos_j[k], sh_se_j[k], sh_orig_j[k], u, dsf_table, excl_keys, n_excl, my_f, my_u, my_g);
                 }
                 int atom_a = start_i + tid;
                 atomic_fetch_add_explicit(&f_atomic[3 * atom_a + 0], my_f.x, memory_order_relaxed);
@@ -388,7 +435,7 @@ kernel void lj_dsf_tile_kernel(
                 float2 se_b  = sh_se_j[lj];
                 uint orig_b  = sh_orig_j[lj];
                 for (int k = 0; k < count_i; ++k) {
-                    eval_pair_force_tile(pos_b, se_b, orig_b, sh_pos_i[k], sh_se_i[k], sh_orig_i[k], u, dsf_table, excl_keys, n_excl, my_f, my_u);
+                    eval_pair_force_tile(pos_b, se_b, orig_b, sh_pos_i[k], sh_se_i[k], sh_orig_i[k], u, dsf_table, excl_keys, n_excl, my_f, my_u, my_g);
                 }
                 int atom_b = start_j + lj;
                 atomic_fetch_add_explicit(&f_atomic[3 * atom_b + 0], my_f.x, memory_order_relaxed);
@@ -398,8 +445,29 @@ kernel void lj_dsf_tile_kernel(
         }
     }
 
-    if (my_u != 0.0f) {
-        atomic_fetch_add_explicit(energy_accum, my_u * 0.5f, memory_order_relaxed);
+    // Sum within each SIMD group, then combine their disjoint partials.
+    // Both directions contribute forces; count energy and gradient once.
+    threadgroup float partial[2][10];
+    const float sum_u = simd_sum(my_u);
+    if (simd_lane == 0u) partial[simd_id][0] = sum_u;
+    if (u.compute_virial != 0u) {
+        for (uint col = 0; col < 3; ++col) {
+            for (uint row = 0; row < 3; ++row) {
+                const float value = simd_sum(my_g[col][row]);
+                if (simd_lane == 0u) partial[simd_id][1u + 3u * col + row] = value;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        const float energy = partial[0][0] + (num_simds > 1u ? partial[1][0] : 0.0f);
+        tile_energy[tp_idx] = 0.5f * energy;
+    }
+    if (u.compute_virial != 0u && tid < 9u) {
+        const uint component = tid + 1u;
+        const float virial = partial[0][component] +
+            (num_simds > 1u ? partial[1][component] : 0.0f);
+        tile_virial[9u * tp_idx + tid] = 0.5f * virial;
     }
 }
 
@@ -474,26 +542,9 @@ kernel void lj_dsf_csr_kernel(
                 if (eij > 0.0f) {
                     const float sij = sei.x + sej.x;
                     if (sij > 0.0f) {
-                        const float sij2 = sij * sij;
-                        const float s2 = sij2 * inv_r2;
-                        const float s6 = s2 * s2 * s2;
-                        const float s12 = s6 * s6;
-
-                        const float s2c = sij2 * u.inv_rc2;
-                        const float s6c = s2c * s2c * s2c;
-                        const float s12c = s6c * s6c;
-
-                        float u_lj = 4.0f * eij * ((s12 - s6) - (s12c - s6c));
-                        float c_lj = 24.0f * eij * (2.0f * s12 - s6) * inv_r2;
-
-                        if (u.use_lfs != 0u) {
-                            const float duc = 24.0f * eij * (s6c - 2.0f * s12c) * u.inv_rc;
-                            u_lj -= duc * (r - u.rcut);
-                            c_lj += duc * inv_r;
-                        }
-
-                        u_pair += w_lj * u_lj;
-                        c_total += w_lj * c_lj;
+                        const float2 lj = lj_energy_force(sij, eij, r, inv_r, inv_r2, u);
+                        u_pair += w_lj * lj.x;
+                        c_total += w_lj * lj.y;
                     }
                 }
             }
@@ -520,22 +571,13 @@ kernel void lj_dsf_csr_kernel(
             fzi += fz;
 
             if (FC_COMPUTE_VIRIAL) {
-                float wx = 0.0f, wy = 0.0f, wz = 0.0f;
-                if (u.is_triclinic == 0u) {
-                    wx = dx * u.inv_L0;
-                    wy = dy * u.inv_L1;
-                    wz = dz * u.inv_L2;
-                } else {
-                    wx = u.Hinv[0] * dx + u.Hinv[3] * dy + u.Hinv[6] * dz;
-                    wy = u.Hinv[1] * dx + u.Hinv[4] * dy + u.Hinv[7] * dz;
-                    wz = u.Hinv[2] * dx + u.Hinv[5] * dy + u.Hinv[8] * dz;
-                }
+                const float3 frac = fractional_displacement(disp, u);
                 const float gx = -fx;
                 const float gy = -fy;
                 const float gz = -fz;
-                v00 += gx * wx; v10 += gy * wx; v20 += gz * wx;
-                v01 += gx * wy; v11 += gy * wy; v21 += gz * wy;
-                v02 += gx * wz; v12 += gy * wz; v22 += gz * wz;
+                v00 += gx * frac.x; v10 += gy * frac.x; v20 += gz * frac.x;
+                v01 += gx * frac.y; v11 += gy * frac.y; v21 += gz * frac.y;
+                v02 += gx * frac.z; v12 += gy * frac.z; v22 += gz * frac.z;
             }
         }
     }
@@ -675,20 +717,22 @@ kernel void reduce_energy_virial_kernel(
     float sv3 = 0.0f, sv4 = 0.0f, sv5 = 0.0f;
     float sv6 = 0.0f, sv7 = 0.0f, sv8 = 0.0f;
 
-    for (uint i = gid; i < ru.n_atoms; i += total_threads) {
+    for (uint i = gid; i < ru.n_nb_energies; i += total_threads) {
         su += u_nb[i];
-        if (ru.has_bonded != 0u) {
-            sb += u_bond[i];
-        }
-        if (ru.compute_ke != 0u) {
-            const float4 pv = p_f4[i];
-            ske += 0.5f * (pv.x * pv.x + pv.y * pv.y + pv.z * pv.z) * pv.w;
-        }
         if (ru.compute_virial != 0u) {
             const uint vb = 9u * i;
             sv0 += vir_out[vb + 0u]; sv1 += vir_out[vb + 1u]; sv2 += vir_out[vb + 2u];
             sv3 += vir_out[vb + 3u]; sv4 += vir_out[vb + 4u]; sv5 += vir_out[vb + 5u];
             sv6 += vir_out[vb + 6u]; sv7 += vir_out[vb + 7u]; sv8 += vir_out[vb + 8u];
+        }
+    }
+    if (ru.has_bonded != 0u || ru.compute_ke != 0u) {
+        for (uint i = gid; i < ru.n_atoms; i += total_threads) {
+            if (ru.has_bonded != 0u) sb += u_bond[i];
+            if (ru.compute_ke != 0u) {
+                const float4 pv = p_f4[i];
+                ske += 0.5f * (pv.x * pv.x + pv.y * pv.y + pv.z * pv.z) * pv.w;
+            }
         }
     }
 
@@ -896,6 +940,115 @@ kernel void verlet_kick_drift_kernel(
 }
 )";
 
+// Keep the standard force kernels' math flags unchanged. Compensated position
+// and momentum updates require the order of operations in two_sum to survive.
+static const char* METAL_RESIDENT_SOURCE = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct ResidentUniforms {
+    uint n;
+    float dt, limit2, lx, ly, lz;
+    float lx_lo, ly_lo, lz_lo;
+};
+
+struct ResidentState {
+    float4 q_hi, q_lo, p_hi, p_lo;
+};
+
+inline void add_split(thread float3& high, thread float3& low, float3 amount) {
+    float3 sum = high + amount;
+    float3 part = sum - high;
+    low += (high - (sum - part)) + (amount - part);
+    high = sum + low;
+    low -= high - sum;
+}
+
+inline ResidentState kicked(ResidentState state, float3 force, float half_dt) {
+    float3 high = state.p_hi.xyz;
+    float3 low = state.p_lo.xyz;
+    float3 kick = half_dt * force;
+    low += fma(float3(half_dt), force, -kick);
+    add_split(high, low, kick);
+    state.p_hi.xyz = high;
+    state.p_lo.xyz = low;
+    return state;
+}
+
+kernel void resident_propose(
+    device const ResidentState* current [[buffer(0)]],
+    device ResidentState* candidate [[buffer(1)]],
+    device const float* force [[buffer(2)]],
+    device const float4* reference [[buffer(3)]],
+    device atomic_uint* invalid [[buffer(4)]],
+    constant ResidentUniforms& u [[buffer(5)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= u.n) return;
+    const float3 box(u.lx, u.ly, u.lz);
+    ResidentState updated = kicked(current[i], float3(force[3*i], force[3*i+1], force[3*i+2]), 0.5f*u.dt);
+    const float dt_inv_mass = u.dt * updated.p_hi.w;
+    const float3 drift = dt_inv_mass * updated.p_hi.xyz;
+    float3 high = updated.q_hi.xyz;
+    float3 low = updated.q_lo.xyz + dt_inv_mass * updated.p_lo.xyz
+        + fma(float3(dt_inv_mass), updated.p_hi.xyz, -drift);
+    add_split(high, low, drift);
+    const float3 box_low(u.lx_lo, u.ly_lo, u.lz_lo);
+    float3 shift = select(float3(0.0f), box, (high > box) | ((high == box) & (low >= box_low)));
+    shift = select(shift, -box, (high < 0.0f) | ((high == 0.0f) & (low < 0.0f)));
+    low -= sign(shift) * box_low;
+    add_split(high, low, -shift);
+    float3 d = high - reference[i].xyz;
+    d -= box * rint(d / box);
+    // host subtracts a safety margin for float32 reference and box conversion.
+    if (!all(isfinite(high)) || !all(abs(drift) < 0.5f * box) || !(dot(d,d) <= u.limit2)) {
+        atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+    }
+    updated.q_hi.xyz = high;
+    updated.q_lo.xyz = low;
+    candidate[i] = updated;
+}
+
+kernel void resident_commit(
+    device const ResidentState* candidate [[buffer(0)]],
+    device float4* q [[buffer(1)]],
+    device float* force [[buffer(2)]],
+    device const atomic_uint* invalid [[buffer(3)]],
+    constant ResidentUniforms& u [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= u.n) return;
+    if (atomic_load_explicit(invalid, memory_order_relaxed) == 0u) q[i] = candidate[i].q_hi;
+    // On an invalid proposal, forces and energy are re-evaluated only at the
+    // previous committed coordinates. The host can then return that prefix.
+    force[3*i] = force[3*i+1] = force[3*i+2] = 0.0f;
+}
+
+kernel void resident_finish(
+    device ResidentState* candidate [[buffer(0)]],
+    device const float* force [[buffer(1)]],
+    device const atomic_uint* invalid [[buffer(2)]],
+    constant ResidentUniforms& u [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= u.n || atomic_load_explicit(invalid, memory_order_relaxed) != 0u) return;
+    candidate[i] = kicked(candidate[i], float3(force[3*i], force[3*i+1], force[3*i+2]), 0.5f*u.dt);
+}
+)";
+
+struct ResidentUniforms {
+    uint32_t n;
+    float dt, limit2, lx, ly, lz;
+    float lx_lo, ly_lo, lz_lo;
+};
+
+struct ResidentState {
+    Float4 q_hi, q_lo, p_hi, p_lo;
+};
+
+static_assert(sizeof(ResidentState) == 64);
+static_assert(sizeof(ResidentUniforms) == 36);
+
 struct MetalContext {
     std::mutex init_mtx;
     bool initialized = false;
@@ -911,6 +1064,48 @@ struct MetalContext {
     id<MTLComputePipelineState> pso_reduce = nil;
     id<MTLComputePipelineState> pso_bonded = nil;
     id<MTLComputePipelineState> pso_verlet_kd = nil;
+    std::once_flag resident_once;
+    id<MTLComputePipelineState> pso_resident_propose = nil;
+    id<MTLComputePipelineState> pso_resident_commit = nil;
+    id<MTLComputePipelineState> pso_resident_finish = nil;
+
+    bool ensure_resident() {
+        std::call_once(resident_once, [&]() {
+            @autoreleasepool {
+                MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+                if (@available(macOS 15.0, *)) {
+                    [options setMathMode:MTLMathModeSafe];
+                } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    [options setFastMathEnabled:NO];
+#pragma clang diagnostic pop
+                }
+                NSError* error = nil;
+                id<MTLLibrary> resident = [device newLibraryWithSource:
+                    [NSString stringWithUTF8String:METAL_RESIDENT_SOURCE] options:options error:&error];
+                [options release];
+                if (!resident) {
+                    NSLog(@"trium_gpu_metal: Resident shader compile failed: %@", error);
+                    return;
+                }
+                auto pipeline = [&](NSString* name) -> id<MTLComputePipelineState> {
+                    id<MTLFunction> fn = [resident newFunctionWithName:name];
+                    if (!fn) return nil;
+                    NSError* pso_error = nil;
+                    id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&pso_error];
+                    [fn release];
+                    if (!pso) NSLog(@"trium_gpu_metal: Resident pipeline creation failed: %@", pso_error);
+                    return pso;
+                };
+                pso_resident_propose = pipeline(@"resident_propose");
+                pso_resident_commit = pipeline(@"resident_commit");
+                pso_resident_finish = pipeline(@"resident_finish");
+                [resident release];
+            }
+        });
+        return pso_resident_propose && pso_resident_commit && pso_resident_finish;
+    }
     id<MTLComputePipelineState> pso_verlet_tile = nil;
     id<MTLBuffer> dummy_buf = nil;
 
@@ -941,7 +1136,12 @@ struct MetalContext {
 
             NSError* error = nil;
             NSString* src = [NSString stringWithUTF8String:METAL_SHADER_SOURCE];
-            library = [device newLibraryWithSource:src options:nil error:&error];
+            MTLCompileOptions* lib_opts = [[MTLCompileOptions alloc] init];
+            if (@available(macOS 13.0, *)) {
+                [lib_opts setLanguageVersion:MTLLanguageVersion3_0];
+            }
+            library = [device newLibraryWithSource:src options:lib_opts error:&error];
+            [lib_opts release];
             if (!library) {
                 NSLog(@"trium_gpu_metal: Metal shader compile failed: %@", error);
                 available = false;
@@ -1199,6 +1399,9 @@ struct XbtGpuVerletPlan {
     size_t cached_n_angles = 0;
     uint64_t cached_topo_hash = 0;
     bool use_tile_stream = false;
+    bool explicit_compact_stream = false;
+    std::array<double, 3> compact_box{};
+    double compact_skin = 0.0;
     size_t n_tile_pairs = 0;
     id<MTLBuffer> buf_tile_pairs = nil;
     id<MTLBuffer> buf_tile_starts = nil;
@@ -1208,6 +1411,8 @@ struct XbtGpuVerletPlan {
     uint32_t n_gpu_excl = 0;
 
     std::mutex eval_mtx;
+    int profiling_mode = 0;
+    std::array<double, 7> phase_seconds{};
 
     ~XbtGpuVerletPlan() {
         auto rel = [](id<MTLBuffer>& b) {
@@ -1375,7 +1580,7 @@ XBT_GPU_EXPORT int32_t xbt_gpu_probe_device(
     }
 }
 
-XBT_GPU_EXPORT void* xbt_gpu_verlet_plan_create(
+static void* create_verlet_plan(
     size_t n_atoms,
     const double* q,
     const double* sigma,
@@ -1401,9 +1606,20 @@ XBT_GPU_EXPORT void* xbt_gpu_verlet_plan_create(
     double skin,
     double alpha_dsf,
     double coulomb_prefactor,
-    int use_lfs
+    int use_lfs,
+    bool force_stream
 ) {
-    if (!q || n_atoms == 0 || rcut <= 0.0) {
+    if (!q || n_atoms == 0 || n_atoms > INT32_MAX / 3 || rcut <= 0.0) {
+        return nullptr;
+    }
+
+    const bool have_tiles = n_tile_pairs > 0 && tile_i && tile_j && tile_starts && tile_ends;
+    const bool use_stream = have_tiles && n_scaled == 0 &&
+        (force_stream || (use_lfs == 0 && n_atoms > 4096));
+    if (force_stream && (!use_stream || !order || (n_excl > 0 && !excl_keys))) {
+        return nullptr;
+    }
+    if (use_stream && (n_tile_pairs > UINT32_MAX / 9u || n_excl > UINT32_MAX)) {
         return nullptr;
     }
 
@@ -1411,8 +1627,18 @@ XBT_GPU_EXPORT void* xbt_gpu_verlet_plan_create(
     if (!ctx.ensure_init() || ctx.device == nil) {
         return nullptr;
     }
+    if (use_stream && ([ctx.pso_verlet_tile threadExecutionWidth] < 32 ||
+                       [ctx.pso_verlet_tile maxTotalThreadsPerThreadgroup] < 64)) {
+        return nullptr;
+    }
 
     auto plan = std::make_unique<XbtGpuVerletPlan>();
+    if (force_stream && box_H && box_H[1] == 0.0 && box_H[2] == 0.0 && box_H[3] == 0.0
+        && box_H[5] == 0.0 && box_H[6] == 0.0 && box_H[7] == 0.0) {
+        plan->explicit_compact_stream = true;
+        plan->compact_box = {box_H[0], box_H[4], box_H[8]};
+        plan->compact_skin = skin;
+    }
     plan->n_atoms = n_atoms;
     plan->do_lj = (sigma != nullptr && epsilon != nullptr);
     plan->do_coul = (charge != nullptr && coulomb_prefactor != 0.0 && alpha_dsf > 0.0);
@@ -1439,18 +1665,18 @@ XBT_GPU_EXPORT void* xbt_gpu_verlet_plan_create(
     plan->atom_to_morton.resize(n_atoms, -1);
     plan->chg_f.resize(n_atoms, 0.0f);
 
-    std::vector<double> morton_q(3 * n_atoms, 0.0);
+    std::vector<double> morton_q(use_stream ? 0 : 3 * n_atoms, 0.0);
     std::vector<Float2> sig_eps_host(n_atoms, Float2{0.0f, 0.0f});
     std::vector<uint8_t> seen_atom(n_atoms, 0);
     bool is_perm = (order != nullptr);
 
     for (size_t r = 0; r < n_atoms; ++r) {
         const int32_t atom1 = order ? order[r] : static_cast<int32_t>(r + 1);
-        const int32_t atom0 = atom1 - 1;
-        if (atom0 < 0 || static_cast<size_t>(atom0) >= n_atoms) {
+        if (atom1 < 1 || static_cast<size_t>(atom1) > n_atoms) {
             is_perm = false;
             continue;
         }
+        const int32_t atom0 = atom1 - 1;
         if (seen_atom[static_cast<size_t>(atom0)]) {
             is_perm = false;
         } else {
@@ -1460,9 +1686,11 @@ XBT_GPU_EXPORT void* xbt_gpu_verlet_plan_create(
         plan->atom_to_morton[static_cast<size_t>(atom0)] = static_cast<int32_t>(r);
         const size_t ua = static_cast<size_t>(atom0);
 
-        morton_q[3 * r + 0] = q[3 * ua + 0];
-        morton_q[3 * r + 1] = q[3 * ua + 1];
-        morton_q[3 * r + 2] = q[3 * ua + 2];
+        if (!use_stream) {
+            morton_q[3 * r + 0] = q[3 * ua + 0];
+            morton_q[3 * r + 1] = q[3 * ua + 1];
+            morton_q[3 * r + 2] = q[3 * ua + 2];
+        }
 
         if (plan->do_lj) {
             const float hs = static_cast<float>(0.5 * sigma[ua]);
@@ -1476,29 +1704,22 @@ XBT_GPU_EXPORT void* xbt_gpu_verlet_plan_create(
     }
     plan->order_is_perm = is_perm;
 
-    struct AcceptedPair {
-        int32_t r;
-        int32_t c;
-        float w_lj;
-        float w_coul;
-    };
-    std::vector<AcceptedPair> accepted;
-    std::vector<uint32_t> row_counts(n_atoms, 0);
-    bool any_scaled = false;
-
-    if (n_tile_pairs > 0 && tile_i && tile_j && tile_starts && tile_ends &&
-        use_lfs == 0 && n_scaled == 0 && n_atoms > 4096) {
+    if (use_stream) {
+        if (force_stream && !is_perm) return nullptr;
         plan->use_tile_stream = true;
         plan->n_tile_pairs = n_tile_pairs;
-        plan->nnz = n_tile_pairs * 32 * 32;
 
         struct Int2 { int32_t x, y; };
+        if (n_tile_pairs > [ctx.device maxBufferLength] / sizeof(Int2)) return nullptr;
         std::vector<Int2> pairs_0based(n_tile_pairs);
         int32_t max_t = 0;
         for (size_t p = 0; p < n_tile_pairs; ++p) {
-            int32_t ti0 = tile_i[p] - 1;
-            int32_t tj0 = tile_j[p] - 1;
-            pairs_0based[p] = Int2{ti0, tj0};
+            if (tile_i[p] < 1 || tile_j[p] < 1 ||
+                static_cast<size_t>(std::max(tile_i[p], tile_j[p])) > n_atoms ||
+                (force_stream && tile_i[p] > tile_j[p])) {
+                return nullptr;
+            }
+            pairs_0based[p] = Int2{tile_i[p] - 1, tile_j[p] - 1};
             if (tile_i[p] > max_t) max_t = tile_i[p];
             if (tile_j[p] > max_t) max_t = tile_j[p];
         }
@@ -1506,17 +1727,23 @@ XBT_GPU_EXPORT void* xbt_gpu_verlet_plan_create(
         std::vector<int32_t> t_starts_0based(n_tiles);
         std::vector<int32_t> t_ends_0based(n_tiles);
         for (size_t t = 0; t < n_tiles; ++t) {
+            if (tile_starts[t] < 1 || tile_ends[t] < tile_starts[t] ||
+                static_cast<size_t>(tile_ends[t]) > n_atoms ||
+                tile_ends[t] - tile_starts[t] >= 32 ||
+                (force_stream && tile_starts[t] != (t > 0 ? tile_ends[t - 1] + 1 : 1))) {
+                return nullptr;
+            }
             t_starts_0based[t] = tile_starts[t] - 1;
             t_ends_0based[t]   = tile_ends[t];
         }
+        if (force_stream && static_cast<size_t>(t_ends_0based.back()) != n_atoms) return nullptr;
 
         @autoreleasepool {
             plan->buf_q_f4 = [ctx.device newBufferWithLength:n_atoms * sizeof(Float4) options:MTLResourceStorageModeShared];
             plan->buf_sig_eps = [ctx.device newBufferWithLength:n_atoms * sizeof(Float2) options:MTLResourceStorageModeShared];
             plan->buf_f_out = [ctx.device newBufferWithLength:3 * n_atoms * sizeof(float) options:MTLResourceStorageModeShared];
-            plan->buf_u_out = [ctx.device newBufferWithLength:sizeof(float) options:MTLResourceStorageModeShared];
-            plan->buf_vir_out = [ctx.device newBufferWithLength:9 * sizeof(float) options:MTLResourceStorageModeShared];
-            plan->buf_reduce_out = [ctx.device newBufferWithLength:REDUCE_MAX_GROUPS * 10 * sizeof(float) options:MTLResourceStorageModeShared];
+            plan->buf_u_out = [ctx.device newBufferWithLength:n_tile_pairs * sizeof(float) options:MTLResourceStorageModePrivate];
+            plan->buf_reduce_out = [ctx.device newBufferWithLength:REDUCE_MAX_GROUPS * REDUCE_STRIDE * sizeof(float) options:MTLResourceStorageModeShared];
             plan->buf_dsf_table = [ctx.device newBufferWithLength:DSF_N_TAB * sizeof(Float4) options:MTLResourceStorageModeShared];
 
             plan->buf_tile_pairs = [ctx.device newBufferWithBytes:pairs_0based.data() length:n_tile_pairs * sizeof(Int2) options:MTLResourceStorageModeShared];
@@ -1534,20 +1761,12 @@ XBT_GPU_EXPORT void* xbt_gpu_verlet_plan_create(
         }
 
         if (!plan->buf_q_f4 || !plan->buf_sig_eps || !plan->buf_f_out || !plan->buf_u_out ||
+            !plan->buf_reduce_out || !plan->buf_dsf_table || !plan->buf_excl_keys ||
             !plan->buf_tile_pairs || !plan->buf_tile_starts || !plan->buf_tile_ends || !plan->buf_m2a) {
             return nullptr;
         }
 
         std::memcpy([plan->buf_sig_eps contents], sig_eps_host.data(), n_atoms * sizeof(Float2));
-        Float4* q_f4_ptr = static_cast<Float4*>([plan->buf_q_f4 contents]);
-        for (size_t r = 0; r < n_atoms; ++r) {
-            q_f4_ptr[r] = Float4{
-                static_cast<float>(morton_q[3 * r + 0]),
-                static_cast<float>(morton_q[3 * r + 1]),
-                static_cast<float>(morton_q[3 * r + 2]),
-                plan->do_coul ? plan->chg_f[r] : 0.0f
-            };
-        }
 
         if (plan->do_coul) {
             build_dsf_table_float4(rcut, alpha_dsf, static_cast<Float4*>([plan->buf_dsf_table contents]));
@@ -1557,6 +1776,16 @@ XBT_GPU_EXPORT void* xbt_gpu_verlet_plan_create(
 
         return plan.release();
     }
+
+    struct AcceptedPair {
+        int32_t r;
+        int32_t c;
+        float w_lj;
+        float w_coul;
+    };
+    std::vector<AcceptedPair> accepted;
+    std::vector<uint32_t> row_counts(n_atoms, 0);
+    bool any_scaled = false;
 
     if (n_tile_pairs > 0 && tile_i && tile_j && order && tile_starts && tile_ends) {
         const double eff_skin = std::max(skin, 0.02);
@@ -1778,6 +2007,155 @@ XBT_GPU_EXPORT void* xbt_gpu_verlet_plan_create(
     return plan.release();
 }
 
+XBT_GPU_EXPORT void* xbt_gpu_verlet_plan_create(
+    size_t n_atoms,
+    const double* q,
+    const double* sigma,
+    const double* epsilon,
+    const double* charge,
+    const double* box_H,
+    const double* box_Hinv,
+    int is_triclinic,
+    size_t n_tile_pairs,
+    const int32_t* tile_i,
+    const int32_t* tile_j,
+    const int32_t* order,
+    const int32_t* tile_starts,
+    const int32_t* tile_ends,
+    size_t n_excl,
+    const uint64_t* excl_keys,
+    size_t n_scaled,
+    const uint64_t* scaled_keys,
+    const double* scaled_weights,
+    double lj14_scale,
+    double coul14_scale,
+    double rcut,
+    double skin,
+    double alpha_dsf,
+    double coulomb_prefactor,
+    int use_lfs
+) {
+    return create_verlet_plan(
+        n_atoms, q, sigma, epsilon, charge, box_H, box_Hinv, is_triclinic,
+        n_tile_pairs, tile_i, tile_j, order, tile_starts, tile_ends, n_excl, excl_keys,
+        n_scaled, scaled_keys, scaled_weights, lj14_scale, coul14_scale, rcut, skin,
+        alpha_dsf, coulomb_prefactor, use_lfs, false);
+}
+
+XBT_GPU_EXPORT void* xbt_gpu_verlet_plan_create_streaming(
+    size_t n_atoms,
+    const double* q,
+    const double* sigma,
+    const double* epsilon,
+    const double* charge,
+    const double* box_H,
+    const double* box_Hinv,
+    int is_triclinic,
+    size_t n_tile_pairs,
+    const int32_t* tile_i,
+    const int32_t* tile_j,
+    const int32_t* order,
+    const int32_t* tile_starts,
+    const int32_t* tile_ends,
+    size_t n_excl,
+    const uint64_t* excl_keys,
+    size_t n_scaled,
+    const uint64_t* scaled_keys,
+    const double* scaled_weights,
+    double lj14_scale,
+    double coul14_scale,
+    double rcut,
+    double skin,
+    double alpha_dsf,
+    double coulomb_prefactor,
+    int use_lfs
+) {
+    return create_verlet_plan(
+        n_atoms, q, sigma, epsilon, charge, box_H, box_Hinv, is_triclinic,
+        n_tile_pairs, tile_i, tile_j, order, tile_starts, tile_ends, n_excl, excl_keys,
+        n_scaled, scaled_keys, scaled_weights, lj14_scale, coul14_scale, rcut, skin,
+        alpha_dsf, coulomb_prefactor, use_lfs, true);
+}
+
+static void encode_tile_forces(id<MTLComputeCommandEncoder> enc, const MetalContext& ctx,
+                               const XbtGpuVerletPlan& plan, const VerletUniforms& u) {
+    [enc setComputePipelineState:ctx.pso_verlet_tile];
+    [enc setBuffer:plan.buf_q_f4 offset:0 atIndex:0];
+    [enc setBuffer:plan.buf_sig_eps offset:0 atIndex:1];
+    [enc setBuffer:plan.buf_tile_pairs offset:0 atIndex:2];
+    [enc setBuffer:plan.buf_tile_starts offset:0 atIndex:3];
+    [enc setBuffer:plan.buf_tile_ends offset:0 atIndex:4];
+    [enc setBuffer:plan.buf_dsf_table offset:0 atIndex:5];
+    [enc setBytes:&u length:sizeof(VerletUniforms) atIndex:6];
+    [enc setBuffer:plan.buf_f_out offset:0 atIndex:7];
+    [enc setBuffer:plan.buf_u_out offset:0 atIndex:8];
+    [enc setBuffer:u.compute_virial ? plan.buf_vir_out : ctx.dummy_buf offset:0 atIndex:9];
+    [enc setBuffer:plan.buf_m2a offset:0 atIndex:10];
+    [enc setBuffer:plan.buf_excl_keys offset:0 atIndex:11];
+    [enc setBytes:&plan.n_gpu_excl length:sizeof(uint32_t) atIndex:12];
+    const uint32_t pair_count = static_cast<uint32_t>(plan.n_tile_pairs);
+    [enc setBytes:&pair_count length:sizeof(pair_count) atIndex:13];
+
+    constexpr NSUInteger width = 32768;
+    [enc dispatchThreadgroups:MTLSizeMake(std::min<NSUInteger>(pair_count, width),
+                (pair_count + width - 1) / width, 1)
+        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+
+static void clear_tile_forces(id<MTLCommandBuffer> cmdBuf, const XbtGpuVerletPlan& plan) {
+    id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
+    [blit fillBuffer:plan.buf_f_out range:NSMakeRange(0, 3 * plan.n_atoms * sizeof(float)) value:0];
+    [blit endEncoding];
+}
+
+enum class NativePhase : size_t { Pack, Encode, GPU, Reduce, Wait, Readback, Setup };
+
+struct NativeTiming {
+    using Clock = std::chrono::steady_clock;
+    using Point = Clock::time_point;
+    XbtGpuVerletPlan& plan;
+
+    explicit NativeTiming(XbtGpuVerletPlan& p) : plan(p) {
+        if (plan.profiling_mode) plan.phase_seconds.fill(0.0);
+    }
+    Point now() const { return plan.profiling_mode ? Clock::now() : Point{}; }
+    void add(NativePhase phase, Point start) {
+        if (plan.profiling_mode) {
+            plan.phase_seconds[static_cast<size_t>(phase)] += std::chrono::duration<double>(Clock::now() - start).count();
+        }
+    }
+    bool submit(id<MTLCommandBuffer> cb, NativePhase phase) {
+        const Point start = now();
+        [cb commit];
+        [cb waitUntilCompleted];
+        add(NativePhase::Wait, start);
+        if ([cb status] != MTLCommandBufferStatusCompleted) return false;
+        if (plan.profiling_mode) {
+            const double end = [cb GPUEndTime], begin = [cb GPUStartTime];
+            plan.phase_seconds[static_cast<size_t>(phase)] += end > begin && begin > 0.0
+                ? end - begin : std::numeric_limits<double>::quiet_NaN();
+        }
+        return true;
+    }
+};
+
+XBT_GPU_EXPORT void xbt_gpu_verlet_plan_set_profiling(void* ptr, int mode) {
+    if (!ptr) return;
+    auto& plan = *static_cast<XbtGpuVerletPlan*>(ptr);
+    std::lock_guard<std::mutex> lock(plan.eval_mtx);
+    plan.profiling_mode = std::max(0, std::min(2, mode));
+    plan.phase_seconds.fill(0.0);
+}
+
+XBT_GPU_EXPORT int xbt_gpu_verlet_plan_read_phase_times(void* ptr, double* out, size_t n) {
+    if (!ptr || !out || n < 7) return 0;
+    auto& plan = *static_cast<XbtGpuVerletPlan*>(ptr);
+    std::lock_guard<std::mutex> lock(plan.eval_mtx);
+    if (!plan.profiling_mode) return 0;
+    std::copy(plan.phase_seconds.begin(), plan.phase_seconds.end(), out);
+    return 1;
+}
+
 XBT_GPU_EXPORT double xbt_gpu_verlet_plan_eval(
     void* gpu_plan_ptr,
     const double* q,
@@ -1791,6 +2169,9 @@ XBT_GPU_EXPORT double xbt_gpu_verlet_plan_eval(
     if (!gpu_plan_ptr) return 0.0;
     XbtGpuVerletPlan& plan = *static_cast<XbtGpuVerletPlan*>(gpu_plan_ptr);
     const size_t n_atoms = plan.n_atoms;
+    std::lock_guard<std::mutex> lock(plan.eval_mtx);
+    NativeTiming timing(plan);
+    const auto setup_start = timing.now();
 
     if (out_forces && n_atoms > 0) {
         std::memset(out_forces, 0, 3 * n_atoms * sizeof(double));
@@ -1806,8 +2187,8 @@ XBT_GPU_EXPORT double xbt_gpu_verlet_plan_eval(
     MetalContext& ctx = get_metal_context();
     if (!ctx.ensure_init()) return 0.0;
 
-    std::lock_guard<std::mutex> lock(plan.eval_mtx);
-
+    timing.add(NativePhase::Setup, setup_start);
+    const auto pack_start = timing.now();
     // Pack q + charge into unified shared float4 buffer in Morton order
     Float4* q_f4 = static_cast<Float4*>([plan.buf_q_f4 contents]);
     const int32_t* m2a = plan.morton_to_atom.data();
@@ -1828,6 +2209,7 @@ XBT_GPU_EXPORT double xbt_gpu_verlet_plan_eval(
     }
 
     const bool has_box = (box_H != nullptr);
+    timing.add(NativePhase::Pack, pack_start);
     const bool need_vir = (compute_virial != 0) && (out_virial9 != nullptr) && has_box;
     const VerletUniforms u = build_verlet_uniforms(plan, box_H, box_Hinv, is_triclinic, need_vir);
 
@@ -1840,89 +2222,58 @@ XBT_GPU_EXPORT double xbt_gpu_verlet_plan_eval(
 
     ReduceUniforms ru{};
     ru.n_atoms = static_cast<uint32_t>(n_atoms);
+    ru.n_nb_energies = plan.use_tile_stream ? static_cast<uint32_t>(plan.n_tile_pairs) : ru.n_atoms;
     ru.compute_virial = need_vir ? 1u : 0u;
     ru.has_bonded = 0u;
     ru.compute_ke = 0u;
-    if (plan.use_tile_stream) {
-        @autoreleasepool {
-            id<MTLCommandBuffer> cmdBuf = [ctx.queue commandBuffer];
-
-            id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
-            [blit fillBuffer:plan.buf_f_out range:NSMakeRange(0, 3 * n_atoms * sizeof(float)) value:0];
-            [blit fillBuffer:plan.buf_u_out range:NSMakeRange(0, sizeof(float)) value:0];
-            [blit fillBuffer:plan.buf_vir_out range:NSMakeRange(0, 9 * sizeof(float)) value:0];
-            [blit endEncoding];
-
-            id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
-            [enc setComputePipelineState:ctx.pso_verlet_tile];
-            [enc setBuffer:plan.buf_q_f4 offset:0 atIndex:0];
-            [enc setBuffer:plan.buf_sig_eps offset:0 atIndex:1];
-            [enc setBuffer:plan.buf_tile_pairs offset:0 atIndex:2];
-            [enc setBuffer:plan.buf_tile_starts offset:0 atIndex:3];
-            [enc setBuffer:plan.buf_tile_ends offset:0 atIndex:4];
-            [enc setBuffer:plan.buf_dsf_table offset:0 atIndex:5];
-            [enc setBytes:&u length:sizeof(VerletUniforms) atIndex:6];
-            [enc setBuffer:plan.buf_f_out offset:0 atIndex:7];
-            [enc setBuffer:plan.buf_u_out offset:0 atIndex:8];
-            [enc setBuffer:plan.buf_vir_out offset:0 atIndex:9];
-            [enc setBuffer:plan.buf_m2a offset:0 atIndex:10];
-            [enc setBuffer:plan.buf_excl_keys offset:0 atIndex:11];
-            uint32_t n_ex = plan.n_gpu_excl;
-            [enc setBytes:&n_ex length:sizeof(uint32_t) atIndex:12];
-
-            [enc dispatchThreadgroups:MTLSizeMake(plan.n_tile_pairs, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            [enc endEncoding];
-
-            [cmdBuf commit];
-            [cmdBuf waitUntilCompleted];
-        }
-
-        const float* f_out = static_cast<const float*>([plan.buf_f_out contents]);
-        if (out_forces) {
-            if (plan.order_is_perm) {
-                for (size_t r = 0; r < n_atoms; ++r) {
-                    const int32_t orig = plan.morton_to_atom[r];
-                    if (orig >= 0 && static_cast<size_t>(orig) < n_atoms) {
-                        out_forces[3 * orig + 0] = static_cast<double>(f_out[3 * r + 0]);
-                        out_forces[3 * orig + 1] = static_cast<double>(f_out[3 * r + 1]);
-                        out_forces[3 * orig + 2] = static_cast<double>(f_out[3 * r + 2]);
-                    }
-                }
-            } else {
-                for (size_t i = 0; i < 3 * n_atoms; ++i) {
-                    out_forces[i] = static_cast<double>(f_out[i]);
-                }
-            }
-        }
-        const float u_val = *static_cast<const float*>([plan.buf_u_out contents]);
-        return static_cast<double>(u_val);
+    if (plan.use_tile_stream && need_vir && !plan.buf_vir_out) {
+        const size_t bytes = plan.n_tile_pairs * 9 * sizeof(float);
+        if (bytes > [ctx.device maxBufferLength]) return std::numeric_limits<double>::quiet_NaN();
+        plan.buf_vir_out = [ctx.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (!plan.buf_vir_out) return std::numeric_limits<double>::quiet_NaN();
     }
 
     @autoreleasepool {
+        auto encode_start = timing.now();
         id<MTLCommandBuffer> cmdBuf = [ctx.queue commandBuffer];
+        if (plan.use_tile_stream) clear_tile_forces(cmdBuf, plan);
         id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
 
-        [enc setComputePipelineState:pso_nb];
-        [enc setBuffer:plan.buf_q_f4      offset:0 atIndex:0];
-        [enc setBuffer:plan.buf_sig_eps   offset:0 atIndex:1];
-        [enc setBuffer:plan.buf_row_ptr   offset:0 atIndex:2];
-        [enc setBuffer:plan.buf_col_idx   offset:0 atIndex:3];
-        [enc setBuffer:plan.buf_wlj       offset:0 atIndex:4];
-        [enc setBuffer:plan.buf_wcoul     offset:0 atIndex:5];
-        [enc setBuffer:plan.buf_dsf_table offset:0 atIndex:6];
-        [enc setBuffer:plan.buf_f_out     offset:0 atIndex:7];
-        [enc setBuffer:plan.buf_u_out     offset:0 atIndex:8];
-        [enc setBuffer:plan.buf_vir_out   offset:0 atIndex:9];
-        [enc setBytes:&u length:sizeof(VerletUniforms) atIndex:10];
+        if (plan.use_tile_stream) {
+            encode_tile_forces(enc, ctx, plan, u);
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        } else {
+            [enc setComputePipelineState:pso_nb];
+            [enc setBuffer:plan.buf_q_f4      offset:0 atIndex:0];
+            [enc setBuffer:plan.buf_sig_eps   offset:0 atIndex:1];
+            [enc setBuffer:plan.buf_row_ptr   offset:0 atIndex:2];
+            [enc setBuffer:plan.buf_col_idx   offset:0 atIndex:3];
+            [enc setBuffer:plan.buf_wlj       offset:0 atIndex:4];
+            [enc setBuffer:plan.buf_wcoul     offset:0 atIndex:5];
+            [enc setBuffer:plan.buf_dsf_table offset:0 atIndex:6];
+            [enc setBuffer:plan.buf_f_out     offset:0 atIndex:7];
+            [enc setBuffer:plan.buf_u_out     offset:0 atIndex:8];
+            [enc setBuffer:plan.buf_vir_out   offset:0 atIndex:9];
+            [enc setBytes:&u length:sizeof(VerletUniforms) atIndex:10];
 
-        const MTLSize tgSize = MTLSizeMake(tg_w, 1, 1);
-        const MTLSize gridSize = MTLSizeMake(static_cast<NSUInteger>(n_atoms) * 8u, 1, 1);
-        [enc dispatchThreads:gridSize threadsPerThreadgroup:tgSize];
+            const MTLSize tgSize = MTLSizeMake(tg_w, 1, 1);
+            const MTLSize gridSize = MTLSizeMake(static_cast<NSUInteger>(n_atoms) * 8u, 1, 1);
+            [enc dispatchThreads:gridSize threadsPerThreadgroup:tgSize];
 
+        }
+
+        const bool split = plan.profiling_mode == 2;
+        if (split) {
+            [enc endEncoding];
+            timing.add(NativePhase::Encode, encode_start);
+            if (!timing.submit(cmdBuf, NativePhase::GPU)) return std::numeric_limits<double>::quiet_NaN();
+            encode_start = timing.now();
+            cmdBuf = [ctx.queue commandBuffer];
+            enc = [cmdBuf computeCommandEncoder];
+        }
         [enc setComputePipelineState:ctx.pso_reduce];
         [enc setBuffer:plan.buf_u_out      offset:0 atIndex:0];
-        [enc setBuffer:plan.buf_vir_out    offset:0 atIndex:1];
+        [enc setBuffer:need_vir ? plan.buf_vir_out : ctx.dummy_buf offset:0 atIndex:1];
         [enc setBuffer:ctx.dummy_buf       offset:0 atIndex:2];
         [enc setBuffer:ctx.dummy_buf       offset:0 atIndex:3];
         [enc setBuffer:plan.buf_reduce_out offset:0 atIndex:4];
@@ -1932,19 +2283,21 @@ XBT_GPU_EXPORT double xbt_gpu_verlet_plan_eval(
 
         [enc endEncoding];
 
-        [cmdBuf commit];
-        [cmdBuf waitUntilCompleted];
+        timing.add(NativePhase::Encode, encode_start);
+        if (!timing.submit(cmdBuf, split ? NativePhase::Reduce : NativePhase::GPU)) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
     }
 
+    const auto readback_start = timing.now();
     const float* f_out = static_cast<const float*>([plan.buf_f_out contents]);
     if (out_forces) {
         for (size_t r = 0; r < n_atoms; ++r) {
-            const int32_t atom = m2a[r];
-            if (atom >= 0 && static_cast<size_t>(atom) < n_atoms) {
-                const size_t ua = static_cast<size_t>(atom);
-                out_forces[3 * ua + 0] += static_cast<double>(f_out[3 * r + 0]);
-                out_forces[3 * ua + 1] += static_cast<double>(f_out[3 * r + 1]);
-                out_forces[3 * ua + 2] += static_cast<double>(f_out[3 * r + 2]);
+            const size_t atom = plan.use_tile_stream && !plan.order_is_perm ? r : m2a[r];
+            if (atom < n_atoms) {
+                out_forces[3 * atom + 0] += static_cast<double>(f_out[3 * r + 0]);
+                out_forces[3 * atom + 1] += static_cast<double>(f_out[3 * r + 1]);
+                out_forces[3 * atom + 2] += static_cast<double>(f_out[3 * r + 2]);
             }
         }
     }
@@ -1955,6 +2308,7 @@ XBT_GPU_EXPORT double xbt_gpu_verlet_plan_eval(
         sum_u += static_cast<double>(partial[g * REDUCE_STRIDE + 0]);
     }
 
+    const double pair_weight = plan.use_tile_stream ? 1.0 : 0.5;
     if (need_vir) {
         double v_acc[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         for (NSUInteger g = 0; g < num_groups; ++g) {
@@ -1964,11 +2318,249 @@ XBT_GPU_EXPORT double xbt_gpu_verlet_plan_eval(
             }
         }
         for (int v = 0; v < 9; ++v) {
-            out_virial9[v] = 0.5 * v_acc[v];
+            out_virial9[v] = pair_weight * v_acc[v];
         }
     }
 
-    return 0.5 * sum_u;
+    timing.add(NativePhase::Readback, readback_start);
+    return pair_weight * sum_u;
+}
+
+// reference_q is the exact host coordinate array used to build the supplied
+// candidates. Only orthorhombic explicit streaming plans are eligible.
+// On success, q/p/f/energies describe the last complete kick-drift-kick step.
+// On failure, all host output arrays remain untouched.
+XBT_GPU_EXPORT int xbt_gpu_md_spatial_batch_run(
+    void* gpu_plan_ptr, double* q, double* p, const double* inv_mass,
+    const double* reference_q, const double* box_H, const double* box_Hinv,
+    double skin, double dt, int n_steps, double* out_f, double* out_pe,
+    double* out_ke, int* out_completed
+) {
+    if (!gpu_plan_ptr || !q || !p || !inv_mass || !reference_q || !box_H
+        || !out_completed || n_steps < 1 || !(skin > 0.0) || !std::isfinite(skin)
+        || !std::isfinite(dt) || !std::isfinite(static_cast<float>(dt))) return 0;
+    auto& plan = *static_cast<XbtGpuVerletPlan*>(gpu_plan_ptr);
+    if (!plan.explicit_compact_stream || !plan.order_is_perm || plan.n_atoms > UINT32_MAX / 3u) return 0;
+
+    const std::array<double, 3> box = {box_H[0], box_H[4], box_H[8]};
+    if (box != plan.compact_box || skin != plan.compact_skin) return 0;
+    for (int k = 0; k < 9; ++k) {
+        if (k % 4 == 0) {
+            if (!(box_H[k] > 0.0) || !std::isfinite(box_H[k])
+                || !std::isfinite(static_cast<float>(box_H[k]))
+                || (box_Hinv && (!std::isfinite(box_Hinv[k]) || std::abs(box_H[k] * box_Hinv[k] - 1.0) > 1e-12))) return 0;
+        } else if (box_H[k] != 0.0 || (box_Hinv && box_Hinv[k] != 0.0)) {
+            return 0;
+        }
+    }
+    // The reference subtraction, periodic wrap, and squared length each
+    // round in float32. Leave a conservative margin across all three axes.
+    const double margin = 16 * std::numeric_limits<float>::epsilon() *
+        *std::max_element(box.begin(), box.end());
+    const double limit = 0.5 * skin - margin;
+    if (!(limit > 0.0) || !std::isfinite(static_cast<float>(limit * limit))) return 0;
+    const ResidentUniforms u{
+        static_cast<uint32_t>(plan.n_atoms), static_cast<float>(dt), static_cast<float>(limit * limit),
+        static_cast<float>(box[0]), static_cast<float>(box[1]), static_cast<float>(box[2]),
+        static_cast<float>(box[0] - static_cast<float>(box[0])),
+        static_cast<float>(box[1] - static_cast<float>(box[1])),
+        static_cast<float>(box[2] - static_cast<float>(box[2]))
+    };
+    MetalContext& ctx = get_metal_context();
+    if (!ctx.ensure_init() || !ctx.ensure_resident()) return 0;
+    std::lock_guard<std::mutex> lock(plan.eval_mtx);
+    NativeTiming timing(plan);
+    const auto setup_start = timing.now();
+
+    struct ScopedBuffers {
+        id<MTLBuffer> state[2] = {nil, nil};
+        id<MTLBuffer> ref = nil;
+        id<MTLBuffer> invalid = nil;
+        ~ScopedBuffers() {
+            [state[0] release]; [state[1] release];
+            [ref release]; [invalid release];
+        }
+    } scratch;
+    @autoreleasepool {
+        for (auto& buf : scratch.state) {
+            buf = [ctx.device newBufferWithLength:plan.n_atoms * sizeof(ResidentState)
+                options:MTLResourceStorageModeShared];
+        }
+        scratch.ref = [ctx.device newBufferWithLength:plan.n_atoms * sizeof(Float4)
+            options:MTLResourceStorageModeShared];
+        scratch.invalid = [ctx.device newBufferWithLength:sizeof(uint32_t)
+            options:MTLResourceStorageModeShared];
+    }
+    if (!scratch.state[0] || !scratch.state[1] || !scratch.ref || !scratch.invalid) return 0;
+
+    timing.add(NativePhase::Setup, setup_start);
+    const auto pack_start = timing.now();
+    auto* state = static_cast<ResidentState*>([scratch.state[0] contents]);
+    auto* ref = static_cast<Float4*>([scratch.ref contents]);
+    auto* packed_q = static_cast<Float4*>([plan.buf_q_f4 contents]);
+    auto* invalid = static_cast<uint32_t*>([scratch.invalid contents]);
+    *invalid = 0;
+    for (size_t i = 0; i < plan.n_atoms; ++i) {
+        const size_t k = plan.morton_to_atom[i];
+        const float m_inv = static_cast<float>(inv_mass[k]);
+        if (!(m_inv > 0.0f) || !std::isfinite(m_inv)) return 0;
+        float hi[3], lo[3], ph[3], pl[3], rc[3];
+        double d2 = 0.0;
+        for (size_t axis = 0; axis < 3; ++axis) {
+            const size_t j = 3*k + axis;
+            if (!std::isfinite(q[j]) || !std::isfinite(reference_q[j]) || q[j] < 0 || q[j] >= box[axis]
+                || !std::isfinite(p[j]) || !std::isfinite(static_cast<float>(p[j]))) return 0;
+            hi[axis] = static_cast<float>(q[j]);
+            lo[axis] = static_cast<float>(q[j] - hi[axis]);
+            ph[axis] = static_cast<float>(p[j]);
+            pl[axis] = static_cast<float>(p[j] - ph[axis]);
+            if (reference_q[j] >= 0 && reference_q[j] < box[axis]) {
+                rc[axis] = static_cast<float>(reference_q[j]);
+            } else {
+                double wrapped = std::fmod(reference_q[j], box[axis]);
+                if (wrapped < 0) wrapped += box[axis];
+                rc[axis] = static_cast<float>(wrapped);
+            }
+            double d = q[j] - static_cast<double>(rc[axis]);
+            if (d > 0.5 * box[axis]) d -= box[axis];
+            if (d < -0.5 * box[axis]) d += box[axis];
+            d2 += d*d;
+        }
+        if (!(d2 <= limit * limit)) return 0;
+        packed_q[i] = Float4{hi[0], hi[1], hi[2], plan.chg_f[i]};
+        state[i] = ResidentState{
+            packed_q[i], Float4{lo[0], lo[1], lo[2], 0},
+            Float4{ph[0], ph[1], ph[2], m_inv}, Float4{pl[0], pl[1], pl[2], 0}
+        };
+        ref[i] = Float4{rc[0], rc[1], rc[2], 0};
+    }
+    timing.add(NativePhase::Pack, pack_start);
+
+    const VerletUniforms vu = build_verlet_uniforms(plan, box_H, box_Hinv, 0, false);
+    const MTLSize grid = MTLSizeMake(plan.n_atoms, 1, 1);
+    const MTLSize workgroup = MTLSizeMake(128, 1, 1);
+    int completed = 0;
+    for (; completed < n_steps; ++completed) {
+        @autoreleasepool {
+            const auto encode_start = timing.now();
+            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+            if (!cb) return 0;
+            if (completed == 0) clear_tile_forces(cb, plan);
+            id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+            if (!encoder) return 0;
+            if (completed == 0) {
+                encode_tile_forces(encoder, ctx, plan, vu);
+                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            id<MTLBuffer> current = scratch.state[completed % 2];
+            id<MTLBuffer> candidate = scratch.state[(completed + 1) % 2];
+
+            [encoder setComputePipelineState:ctx.pso_resident_propose];
+            [encoder setBuffer:current offset:0 atIndex:0];
+            [encoder setBuffer:candidate offset:0 atIndex:1];
+            [encoder setBuffer:plan.buf_f_out offset:0 atIndex:2];
+            [encoder setBuffer:scratch.ref offset:0 atIndex:3];
+            [encoder setBuffer:scratch.invalid offset:0 atIndex:4];
+            [encoder setBytes:&u length:sizeof(u) atIndex:5];
+            [encoder dispatchThreads:grid threadsPerThreadgroup:workgroup];
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            [encoder setComputePipelineState:ctx.pso_resident_commit];
+            [encoder setBuffer:candidate offset:0 atIndex:0];
+            [encoder setBuffer:plan.buf_q_f4 offset:0 atIndex:1];
+            [encoder setBuffer:plan.buf_f_out offset:0 atIndex:2];
+            [encoder setBuffer:scratch.invalid offset:0 atIndex:3];
+            [encoder setBytes:&u length:sizeof(u) atIndex:4];
+            [encoder dispatchThreads:grid threadsPerThreadgroup:workgroup];
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            encode_tile_forces(encoder, ctx, plan, vu);
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [encoder setComputePipelineState:ctx.pso_resident_finish];
+            [encoder setBuffer:candidate offset:0 atIndex:0];
+            [encoder setBuffer:plan.buf_f_out offset:0 atIndex:1];
+            [encoder setBuffer:scratch.invalid offset:0 atIndex:2];
+            [encoder setBytes:&u length:sizeof(u) atIndex:3];
+            [encoder dispatchThreads:grid threadsPerThreadgroup:workgroup];
+            [encoder endEncoding];
+            timing.add(NativePhase::Encode, encode_start);
+            if (!timing.submit(cb, NativePhase::GPU)) return 0;
+            if (*invalid) break;
+        }
+    }
+
+    const NSUInteger red_width = std::min<NSUInteger>([ctx.pso_reduce maxTotalThreadsPerThreadgroup], 256);
+    const NSUInteger red_groups = std::min<NSUInteger>(REDUCE_MAX_GROUPS,
+        std::max<NSUInteger>(1, (plan.n_atoms + red_width - 1) / red_width));
+    ReduceUniforms ru{};
+    ru.n_atoms = static_cast<uint32_t>(plan.n_atoms);
+    ru.n_nb_energies = static_cast<uint32_t>(plan.n_tile_pairs);
+    @autoreleasepool {
+        const auto encode_start = timing.now();
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) return 0;
+        [enc setComputePipelineState:ctx.pso_reduce];
+        [enc setBuffer:plan.buf_u_out offset:0 atIndex:0];
+        [enc setBuffer:ctx.dummy_buf offset:0 atIndex:1];
+        [enc setBuffer:ctx.dummy_buf offset:0 atIndex:2];
+        [enc setBuffer:ctx.dummy_buf offset:0 atIndex:3];
+        [enc setBuffer:plan.buf_reduce_out offset:0 atIndex:4];
+        [enc setBytes:&ru length:sizeof(ru) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(red_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(red_width, 1, 1)];
+        [enc endEncoding];
+        timing.add(NativePhase::Encode, encode_start);
+        if (!timing.submit(cb, NativePhase::Reduce)) return 0;
+    }
+    const auto readback_start = timing.now();
+    const float* partial = static_cast<const float*>([plan.buf_reduce_out contents]);
+    double potential = 0.0;
+    for (size_t g = 0; g < red_groups; ++g) potential += partial[g * REDUCE_STRIDE];
+    if (!std::isfinite(potential)) return 0;
+
+    state = static_cast<ResidentState*>([scratch.state[completed % 2] contents]);
+    const float* f = static_cast<const float*>([plan.buf_f_out contents]);
+    double kinetic = 0.0;
+    for (size_t i = 0; i < plan.n_atoms; ++i) {
+        const ResidentState& s = state[i];
+        double px = static_cast<double>(s.p_hi.x) + s.p_lo.x;
+        double py = static_cast<double>(s.p_hi.y) + s.p_lo.y;
+        double pz = static_cast<double>(s.p_hi.z) + s.p_lo.z;
+        if (!std::isfinite(s.q_hi.x) || !std::isfinite(s.q_hi.y) || !std::isfinite(s.q_hi.z)
+            || !std::isfinite(s.q_lo.x) || !std::isfinite(s.q_lo.y) || !std::isfinite(s.q_lo.z)
+            || !std::isfinite(f[3*i]) || !std::isfinite(f[3*i+1]) || !std::isfinite(f[3*i+2])) return 0;
+        kinetic += (px*px + py*py + pz*pz) * inv_mass[plan.morton_to_atom[i]];
+    }
+    if (!std::isfinite(kinetic)) return 0;
+    if (completed > 0) {
+        auto canonical = [](float high, float low, double length) {
+            const double coord = static_cast<double>(high) + low;
+            if (coord >= length) return coord - length;
+            if (coord < 0) return length + coord;
+            return coord;
+        };
+        for (size_t i = 0; i < plan.n_atoms; ++i) {
+            const size_t k = 3 * plan.morton_to_atom[i];
+            const ResidentState& s = state[i];
+            q[k] = canonical(s.q_hi.x, s.q_lo.x, box[0]);
+            q[k+1] = canonical(s.q_hi.y, s.q_lo.y, box[1]);
+            q[k+2] = canonical(s.q_hi.z, s.q_lo.z, box[2]);
+            p[k] = static_cast<double>(s.p_hi.x) + s.p_lo.x;
+            p[k+1] = static_cast<double>(s.p_hi.y) + s.p_lo.y;
+            p[k+2] = static_cast<double>(s.p_hi.z) + s.p_lo.z;
+        }
+    }
+    if (out_f) {
+        for (size_t i = 0; i < plan.n_atoms; ++i) {
+            const size_t k = 3 * plan.morton_to_atom[i];
+            out_f[k] = f[3*i]; out_f[k+1] = f[3*i+1]; out_f[k+2] = f[3*i+2];
+        }
+    }
+    if (out_pe) *out_pe = potential;
+    if (out_ke) *out_ke = 0.5 * kinetic;
+    *out_completed = completed;
+    timing.add(NativePhase::Readback, readback_start);
+    return 1;
 }
 
 XBT_GPU_EXPORT double xbt_gpu_md_batch_run(
@@ -2215,30 +2807,10 @@ XBT_GPU_EXPORT double xbt_gpu_md_batch_run(
         auto encode_forces = [&]() {
             if (plan.use_tile_stream) {
                 [enc endEncoding];
-                id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
-                [blit fillBuffer:plan.buf_f_out range:NSMakeRange(0, 3 * n_atoms * sizeof(float)) value:0];
-                [blit fillBuffer:plan.buf_u_out range:NSMakeRange(0, sizeof(float)) value:0];
-                [blit endEncoding];
+                clear_tile_forces(cmdBuf, plan);
                 enc = [cmdBuf computeCommandEncoder];
-
-                [enc setComputePipelineState:ctx.pso_verlet_tile];
-                [enc setBuffer:plan.buf_q_f4 offset:0 atIndex:0];
-                [enc setBuffer:plan.buf_sig_eps offset:0 atIndex:1];
-                [enc setBuffer:plan.buf_tile_pairs offset:0 atIndex:2];
-                [enc setBuffer:plan.buf_tile_starts offset:0 atIndex:3];
-                [enc setBuffer:plan.buf_tile_ends offset:0 atIndex:4];
-                [enc setBuffer:plan.buf_dsf_table offset:0 atIndex:5];
-                [enc setBytes:&u length:sizeof(VerletUniforms) atIndex:6];
-                [enc setBuffer:plan.buf_f_out offset:0 atIndex:7];
-                [enc setBuffer:plan.buf_u_out offset:0 atIndex:8];
-                [enc setBuffer:plan.buf_vir_out offset:0 atIndex:9];
-                [enc setBuffer:plan.buf_m2a offset:0 atIndex:10];
-                [enc setBuffer:plan.buf_excl_keys offset:0 atIndex:11];
-                uint32_t n_ex = plan.n_gpu_excl;
-                [enc setBytes:&n_ex length:sizeof(uint32_t) atIndex:12];
-
-                [enc dispatchThreadgroups:MTLSizeMake(plan.n_tile_pairs, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                encode_tile_forces(enc, ctx, plan, u);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             } else {
                 [enc setComputePipelineState:ctx.pso_verlet_novir];
                 [enc setBuffer:plan.buf_q_f4      offset:0 atIndex:0];
@@ -2310,13 +2882,14 @@ XBT_GPU_EXPORT double xbt_gpu_md_batch_run(
 
         ReduceUniforms ru{};
         ru.n_atoms = static_cast<uint32_t>(n_atoms);
+        ru.n_nb_energies = plan.use_tile_stream ? static_cast<uint32_t>(plan.n_tile_pairs) : ru.n_atoms;
         ru.compute_virial = 0u;
         ru.has_bonded = has_bonded ? 1u : 0u;
         ru.compute_ke = 1u;
 
         [enc setComputePipelineState:ctx.pso_reduce];
         [enc setBuffer:plan.buf_u_out      offset:0 atIndex:0];
-        [enc setBuffer:plan.buf_vir_out    offset:0 atIndex:1];
+        [enc setBuffer:ctx.dummy_buf       offset:0 atIndex:1];
         [enc setBuffer:plan.buf_u_bond     offset:0 atIndex:2];
         [enc setBuffer:plan.buf_p_f4       offset:0 atIndex:3];
         [enc setBuffer:plan.buf_reduce_out offset:0 atIndex:4];
@@ -2327,6 +2900,9 @@ XBT_GPU_EXPORT double xbt_gpu_md_batch_run(
         [enc endEncoding];
         [cmdBuf commit];
         [cmdBuf waitUntilCompleted];
+        if ([cmdBuf status] != MTLCommandBufferStatusCompleted) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
     }
 
     // Unpack final q, p, and optional final forces in original atom order
@@ -2363,7 +2939,7 @@ XBT_GPU_EXPORT double xbt_gpu_md_batch_run(
         sum_ke     += static_cast<double>(partial[base + 2]);
     }
 
-    const double pe = 0.5 * sum_u_nb + sum_u_bond;
+    const double pe = (plan.use_tile_stream ? sum_u_nb : 0.5 * sum_u_nb) + sum_u_bond;
     if (out_pe) *out_pe = pe;
     if (out_ke) *out_ke = sum_ke;
     return pe + sum_ke;

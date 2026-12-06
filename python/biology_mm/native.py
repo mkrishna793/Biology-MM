@@ -6,6 +6,8 @@ import ctypes
 import math
 import os
 import sys
+import threading
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional, Sequence, Tuple, Union
@@ -350,6 +352,10 @@ class NativeBridge:
             ctypes.c_int,
         ]
         lib.xbt_gpu_verlet_plan_create.restype = ctypes.c_void_p
+        create_streaming = getattr(lib, "xbt_gpu_verlet_plan_create_streaming", None)
+        if create_streaming is not None:
+            create_streaming.argtypes = lib.xbt_gpu_verlet_plan_create.argtypes
+            create_streaming.restype = ctypes.c_void_p
 
         lib.xbt_gpu_verlet_plan_eval.argtypes = [
             ctypes.c_void_p,
@@ -417,6 +423,15 @@ class NativeBridge:
             ctypes.POINTER(ctypes.c_double),
         ]
         lib.xbt_gpu_md_batch_run.restype = ctypes.c_double
+        if hasattr(lib, "xbt_gpu_md_spatial_batch_run"):
+            double_ptr = ctypes.POINTER(ctypes.c_double)
+            lib.xbt_gpu_md_spatial_batch_run.argtypes = [
+                ctypes.c_void_p,
+                double_ptr, double_ptr, double_ptr, double_ptr, double_ptr, double_ptr,
+                ctypes.c_double, ctypes.c_double, ctypes.c_int,
+                double_ptr, double_ptr, double_ptr, ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.xbt_gpu_md_spatial_batch_run.restype = ctypes.c_int
 
     def probe_hardware(self) -> GPUProfile:
         """Probe active Apple Metal / GPU hardware or report CPU fallback."""
@@ -740,10 +755,24 @@ def gpu_msm_stencil27(
     return get_bridge().gpu_msm_stencil27(Q_grid, stencil_k27, prefactor=prefactor, backend=backend)
 
 
+def _spatial_box_lengths(box_matrix: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    if box_matrix is None:
+        return None
+    lengths = np.diag(box_matrix)
+    if np.any(lengths <= 0) or not np.array_equal(box_matrix, np.diag(lengths)):
+        return None
+    return lengths
+
+
 class GPUVerletPlan:
     """
     Context-managed compiled CSR Verlet neighbor plan for unified LJ + DSF Coulomb
     evaluation on Apple Metal GPU (with automatic CPU/NEON fallback).
+
+    Orthorhombic, neutral LJ systems above 4096 atoms use spatial tiles by
+    default. Set `spatial=True` to select them for a smaller system or
+    `spatial=False` to select the legacy construction. Spatial plans refresh
+    their candidates after a box change or motion beyond half the skin.
     """
 
     TILE_SIZE = 32
@@ -767,6 +796,7 @@ class GPUVerletPlan:
         include_self: bool = True,
         backend: str = "auto",
         bridge: Optional[NativeBridge] = None,
+        spatial: Optional[bool] = None,
     ) -> None:
         self._bridge = bridge or get_bridge()
         self._ptr: Optional[int] = None
@@ -805,23 +835,71 @@ class GPUVerletPlan:
         H_ptr = H_col.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if H_col is not None else ctypes.POINTER(ctypes.c_double)()
         Hinv_ptr = Hinv_col.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if Hinv_col is not None else ctypes.POINTER(ctypes.c_double)()
 
-        # Partition 1..N into tiles of size 32 (1-based indices matching Julia/C++ ABI)
-        n_tiles = (n + self.TILE_SIZE - 1) // self.TILE_SIZE
-        order = np.arange(1, n + 1, dtype=np.int32)
-        tile_starts = np.array([t * self.TILE_SIZE + 1 for t in range(n_tiles)], dtype=np.int32)
-        tile_ends = np.array([min((t + 1) * self.TILE_SIZE, n) for t in range(n_tiles)], dtype=np.int32)
-
-        ti_list = []
-        tj_list = []
-        for ti in range(1, n_tiles + 1):
-            for tj in range(ti, n_tiles + 1):
-                ti_list.append(ti)
-                tj_list.append(tj)
-        tile_i = np.array(ti_list, dtype=np.int32)
-        tile_j = np.array(tj_list, dtype=np.int32)
-
         excl_keys = _encode_pair_keys(exclusions, n, with_weights=False)
         scaled_keys, scaled_weights = _encode_pair_keys(scaled_14, n, with_weights=True)
+        if backend not in ("auto", "cpu", "gpu", "metal"):
+            raise ValueError(f"Unsupported backend '{backend}'")
+
+        lengths = _spatial_box_lengths(H_col)
+        charged = bool(np.any(chg))
+        supports_electrostatics = (
+            not charged or (
+                np.isfinite(chg).all()
+                and math.isfinite(self.alpha_dsf) and self.alpha_dsf > 0.0
+                and math.isfinite(self.coulomb_prefactor) and self.coulomb_prefactor != 0.0
+            )
+        )
+        eligible = lengths is not None and scaled_keys.size == 0 and supports_electrostatics
+        self._spatial = bool(spatial) if spatial is not None else n > 4096 and eligible
+        self._spatial_implicit = spatial is None and self._spatial
+        self._streaming = False
+        stream_create = getattr(self._bridge.gpu, "xbt_gpu_verlet_plan_create_streaming", None)
+        if self._spatial:
+            if lengths is None:
+                raise ValueError("Spatial Verlet plans require a positive orthorhombic box")
+            if scaled_keys.size or not supports_electrostatics:
+                raise ValueError("Spatial Verlet plans support neutral LJ or explicit cutoff DSF without scaled pairs")
+            if not math.isfinite(self.rcut) or self.rcut <= 0 or not math.isfinite(self.skin) or self.skin < 0:
+                raise ValueError("Spatial Verlet plans require a positive cutoff and nonnegative skin")
+            if backend in ("gpu", "metal") and stream_create is None:
+                raise RuntimeError("The spatial Metal bridge is unavailable. Rebuild the Metal library.")
+            from ._spatial_tiles import build_orthorhombic_tiles
+
+            order, tile_starts, tile_ends, tile_i, tile_j = build_orthorhombic_tiles(
+                pos, lengths, self.rcut + self.skin
+            )
+            # Rebuilding candidates must not re-read mutated caller parameters.
+            sig, eps, chg = sig.copy(), eps.copy(), chg.copy()
+            self._sigma, self._epsilon, self._charges = sig, eps, chg
+            self._spatial_lock = threading.RLock()
+            self._reference_box = lengths.copy()
+            self._spatial_options = {
+                "backend": backend,
+                "exclusions": None if exclusions is None else tuple(tuple(pair) for pair in exclusions),
+                "lj14_scale": lj14_scale,
+                "coul14_scale": coul14_scale,
+            }
+        else:
+            # Legacy path for small and unsupported spatial geometries.
+            n_tiles = (n + self.TILE_SIZE - 1) // self.TILE_SIZE
+            n_pairs = n_tiles * (n_tiles + 1) // 2
+            if n_pairs > np.iinfo(np.uint32).max:
+                raise ValueError(
+                    "Legacy all-pair tile construction exceeds the native dispatch limit. "
+                    "Large spatial plans require neutral LJ or cutoff DSF, an orthorhombic box, and no scaled pairs."
+                )
+            order = np.arange(1, n + 1, dtype=np.int32)
+            tile_starts = np.arange(n_tiles, dtype=np.int32) * self.TILE_SIZE + 1
+            tile_ends = np.minimum(tile_starts + self.TILE_SIZE - 1, n)
+            tile_ids = np.arange(1, n_tiles + 1, dtype=np.int32)
+            tile_i = np.repeat(tile_ids, tile_ids[::-1])
+            tile_j = np.empty(n_pairs, dtype=np.int32)
+            offset = 0
+            for i in range(n_tiles):
+                end = offset + n_tiles - i
+                tile_j[offset:end] = tile_ids[i:]
+                offset = end
+        self._candidate_tile_pairs = int(tile_i.size)
 
         excl_ptr = excl_keys.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if excl_keys.size else ctypes.POINTER(ctypes.c_uint64)()
         sk_ptr = scaled_keys.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if scaled_keys.size else ctypes.POINTER(ctypes.c_uint64)()
@@ -830,13 +908,12 @@ class GPUVerletPlan:
         # Keep arrays alive for plan construction
         self._keepalive = (pos, sig, eps, chg, order, tile_starts, tile_ends, tile_i, tile_j, excl_keys, scaled_keys, scaled_weights)
 
-        if backend not in ("auto", "cpu", "gpu", "metal"):
-            raise ValueError(f"Unsupported backend '{backend}'")
-
         want_gpu = (backend != "cpu") and self._bridge.has_gpu_bridge
         if want_gpu:
             assert self._bridge.gpu is not None
-            ptr = self._bridge.gpu.xbt_gpu_verlet_plan_create(
+            streaming = self._spatial and stream_create is not None
+            create = stream_create if streaming else self._bridge.gpu.xbt_gpu_verlet_plan_create
+            ptr = create(
                 ctypes.c_size_t(n),
                 pos.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 sig.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
@@ -867,8 +944,11 @@ class GPUVerletPlan:
             if ptr:
                 self._ptr = int(ptr)
                 self._using_gpu = True
+                self._streaming = streaming
 
         if self._ptr is None:
+            if self._spatial and backend in ("gpu", "metal"):
+                raise RuntimeError("Metal could not create the spatial Verlet plan")
             if not self._bridge.has_cpu_bridge:
                 raise RuntimeError("No native Trium-XBT CPU or GPU bridge library available")
             assert self._bridge.mm is not None
@@ -903,7 +983,11 @@ class GPUVerletPlan:
             if not ptr:
                 raise RuntimeError("xbt_verlet_plan_create failed")
             self._ptr = int(ptr)
-            self._using_gpu = False
+
+        if self._spatial:
+            self._reference_positions = pos.copy()
+            # Native plans own their candidate arrays.
+            self._keepalive = (pos, sig, eps, chg)
 
         # Compute DSF self-energy term matching TriumGPU.jl / TriumXBT.jl
         self._self_energy = 0.0
@@ -918,14 +1002,61 @@ class GPUVerletPlan:
         return self._using_gpu
 
     @property
+    def uses_spatial_tiles(self) -> bool:
+        return getattr(self, "_spatial", False)
+
+    @property
+    def uses_streaming_tiles(self) -> bool:
+        return getattr(self, "_streaming", False)
+
+    @property
+    def candidate_tile_pairs(self) -> int:
+        return getattr(self, "_candidate_tile_pairs", 0)
+
+    def _plan_context(self):
+        return getattr(self, "_spatial_lock", None) or nullcontext()
+
+    def _replacement_plan(self, positions, box, *, spatial):
+        return GPUVerletPlan(
+            positions, self._sigma, self._epsilon, self._charges,
+            box=box, rcut=self.rcut, skin=self.skin,
+            alpha_dsf=self.alpha_dsf, coulomb_prefactor=self.coulomb_prefactor,
+            use_lfs=self.use_lfs, include_self=self.include_self, bridge=self._bridge,
+            spatial=spatial, **self._spatial_options,
+        )
+
+    def _refresh_spatial_tiles(self, positions, lengths):
+        if np.array_equal(lengths, self._reference_box):
+            limit2 = (0.5 * self.skin) ** 2
+            for start in range(0, self.n_atoms, 65_536):
+                block = slice(start, start + 65_536)
+                delta = positions[block] - self._reference_positions[block]
+                delta -= lengths * np.rint(delta / lengths)
+                if not np.all(np.einsum("ij,ij->i", delta, delta) <= limit2):
+                    break
+            else:
+                return
+
+        replacement = self._replacement_plan(positions, lengths, spatial=True)
+        old_ptr, old_using_gpu = self._ptr, self._using_gpu
+        self._ptr, replacement._ptr = replacement._ptr, None
+        self._using_gpu = replacement._using_gpu
+        self._streaming = replacement._streaming
+        self._reference_positions = replacement._reference_positions
+        self._reference_box = replacement._reference_box
+        self._candidate_tile_pairs = replacement._candidate_tile_pairs
+        self._destroy_plan(old_ptr, old_using_gpu)
+
+    @property
     def num_pairs(self) -> int:
-        if self._ptr is None:
-            return 0
-        if self._using_gpu:
-            assert self._bridge.gpu is not None
-            return int(self._bridge.gpu.xbt_gpu_verlet_plan_num_pairs(ctypes.c_void_p(self._ptr)))
-        assert self._bridge.mm is not None
-        return int(self._bridge.mm.xbt_verlet_plan_num_pairs(ctypes.c_void_p(self._ptr)))
+        with self._plan_context():
+            if self._ptr is None:
+                return 0
+            if self._using_gpu:
+                assert self._bridge.gpu is not None
+                return int(self._bridge.gpu.xbt_gpu_verlet_plan_num_pairs(ctypes.c_void_p(self._ptr)))
+            assert self._bridge.mm is not None
+            return int(self._bridge.mm.xbt_verlet_plan_num_pairs(ctypes.c_void_p(self._ptr)))
 
     def eval(
         self,
@@ -936,6 +1067,10 @@ class GPUVerletPlan:
         """
         Evaluate nonbonded LJ + DSF energy, Cartesian forces `(N, 3)`, and virial `dU/dH` `(3, 3)`.
         """
+        with self._plan_context():
+            return self._eval(positions, box, compute_virial)
+
+    def _eval(self, positions, box, compute_virial):
         if self._ptr is None:
             raise RuntimeError("GPUVerletPlan has been closed")
 
@@ -945,6 +1080,14 @@ class GPUVerletPlan:
 
         use_box = self._default_box if box is None else box
         is_tri, H_col, Hinv_col = _as_box_matrices(use_box)
+        if self.uses_spatial_tiles:
+            lengths = _spatial_box_lengths(H_col)
+            if lengths is None:
+                if self._spatial_implicit:
+                    with self._replacement_plan(pos, use_box, spatial=False) as legacy:
+                        return legacy.eval(compute_virial=compute_virial)
+                raise ValueError("Spatial Verlet plans require a positive orthorhombic box")
+            self._refresh_spatial_tiles(pos, lengths)
         H_ptr = H_col.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if H_col is not None else ctypes.POINTER(ctypes.c_double)()
         Hinv_ptr = Hinv_col.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if Hinv_col is not None else ctypes.POINTER(ctypes.c_double)()
 
@@ -984,6 +1127,8 @@ class GPUVerletPlan:
                 )
             )
 
+        if self.uses_spatial_tiles and not math.isfinite(u_pair):
+            raise RuntimeError("Spatial Verlet evaluation failed")
         # Native virial9 is column-major dU/dH[a, b] = [v00, v10, v20, v01, ...]
         virial_3x3 = virial9.reshape((3, 3)).T.copy() if need_vir else np.zeros((3, 3), dtype=np.float64)
         return self._self_energy + u_pair, forces, virial_3x3
@@ -998,10 +1143,16 @@ class GPUVerletPlan:
         bonds: Optional[Sequence[Tuple[int, int, float, float]]] = None,
         angles: Optional[Sequence[Tuple[int, int, int, float, float]]] = None,
         box: Optional[Union[Sequence[float], np.ndarray]] = None,
-    ) -> dict[str, Union[np.ndarray, float]]:
+        *,
+        resident: bool = False,
+    ) -> dict[str, Union[np.ndarray, float, int]]:
         """
         Execute `n_steps` of GPU-resident Velocity Verlet integration via `xbt_gpu_md_batch_run`.
         `bonds` entries are `(i, j, k, r0)` (0-based); `angles` entries are `(i, j, k, ktheta, theta0)` (0-based).
+        Compact plans default to host Verlet updates. ``resident=True`` opts
+        into Metal integration and reports ``resident_steps`` and ``host_steps``.
+        Metal returns before any drift that might outrun its candidate tiles.
+        The host advances that step using a refreshed list and may resume Metal.
         """
         if self._ptr is None:
             raise RuntimeError("GPUVerletPlan has been closed")
@@ -1015,6 +1166,24 @@ class GPUVerletPlan:
             raise ValueError("positions, momenta, and masses shapes do not match n_atoms")
         if np.any(m <= 0) or not np.all(np.isfinite(m)):
             raise ValueError("masses must be positive and finite")
+
+        if self.uses_spatial_tiles:
+            use_box = self._default_box if box is None else box
+            _, H_col, Hinv_col = _as_box_matrices(use_box)
+            lengths = _spatial_box_lengths(H_col)
+            bonded = (bonds is not None and len(bonds)) or (angles is not None and len(angles))
+            if bonded or lengths is None:
+                if self._spatial_implicit:
+                    with self._plan_context(), self._replacement_plan(q, use_box, spatial=False) as legacy:
+                        return legacy.run_batched_steps(q, p, m, dt, n_steps, bonds=bonds, angles=angles, resident=resident)
+                raise ValueError("Spatial plan stepping requires an unbonded system and an orthorhombic box")
+            if not math.isfinite(dt) or n_steps < 0:
+                raise ValueError("Spatial plan stepping requires finite dt and nonnegative steps")
+            if resident and Hinv_col is None:
+                Hinv_col = np.diag(1.0 / lengths).reshape(-1)
+            return self._run_spatial_steps(q, p, m, dt, n_steps, use_box, lengths, H_col, Hinv_col, resident)
+        if resident:
+            raise ValueError("Resident stepping requires a compact spatial Metal plan")
         inv_mass = np.ascontiguousarray(1.0 / m, dtype=np.float64)
 
         use_box = self._default_box if box is None else box
@@ -1096,14 +1265,83 @@ class GPUVerletPlan:
             "total_energy": e_raw + self._self_energy,
         }
 
-    def close(self) -> None:
-        if self._ptr is not None:
-            ptr = self._ptr
-            self._ptr = None
-            if self._using_gpu and self._bridge.gpu is not None:
+    def _run_spatial_steps(self, q, p, masses, dt, n_steps, use_box, lengths, H_col, Hinv_col, resident):
+        advance = getattr(self._bridge.gpu, "xbt_gpu_md_spatial_batch_run", None) if resident else None
+        if resident and (advance is None or not self.uses_streaming_tiles):
+            raise RuntimeError("Resident spatial stepping requires the rebuilt compact Metal bridge")
+        resident_steps = host_steps = 0
+        potential = forces = None
+        inv_mass = np.reciprocal(masses) if advance is not None else None
+        with self._plan_context():
+            if self._ptr is None:
+                raise RuntimeError("GPUVerletPlan has been closed")
+            while resident_steps + host_steps < n_steps:
+                if advance is not None:
+                    self._refresh_spatial_tiles(q, lengths)
+                    requested = min(n_steps - resident_steps - host_steps, 64)
+                    segment = self._resident_spatial_segment(advance, q, p, inv_mass, H_col, Hinv_col, dt, requested)
+                    if segment is not None:
+                        completed, potential, forces = segment
+                        resident_steps += completed
+                        if completed == requested:
+                            continue
+                    else:
+                        # The bridge leaves coordinates and momenta untouched on failure.
+                        # End this call on the host when Metal cannot start a segment.
+                        advance = None
+                if forces is None:
+                    potential, forces, _ = self._eval(q, use_box, False)
+                p += (0.5 * dt) * forces
+                q += (dt * p) / masses[:, None]
+                np.remainder(q, lengths, out=q)
+                potential, forces, _ = self._eval(q, use_box, False)
+                p += (0.5 * dt) * forces
+                host_steps += 1
+            if forces is None:
+                potential, forces, _ = self._eval(q, use_box, False)
+        kinetic = float(0.5 * np.sum(np.einsum("ij,ij->i", p, p) / masses))
+        return {
+            "positions": q, "momenta": p, "forces": forces,
+            "potential_energy": potential, "kinetic_energy": kinetic,
+            "total_energy": potential + kinetic,
+            "resident_steps": resident_steps, "host_steps": host_steps,
+        }
+
+    def _resident_spatial_segment(self, advance, q, p, inv_mass, H_col, Hinv_col, dt, n_steps):
+        double_ptr = ctypes.POINTER(ctypes.c_double)
+        forces = np.empty_like(q)
+        energy = ctypes.c_double()
+        kinetic = ctypes.c_double()
+        completed = ctypes.c_int()
+        ok = advance(
+            ctypes.c_void_p(self._ptr),
+            q.ctypes.data_as(double_ptr),
+            p.ctypes.data_as(double_ptr),
+            inv_mass.ctypes.data_as(double_ptr),
+            self._reference_positions.ctypes.data_as(double_ptr),
+            H_col.ctypes.data_as(double_ptr),
+            Hinv_col.ctypes.data_as(double_ptr),
+            self.skin, dt, n_steps,
+            forces.ctypes.data_as(double_ptr),
+            ctypes.byref(energy), ctypes.byref(kinetic), ctypes.byref(completed),
+        )
+        if not ok:
+            return None
+        if not 0 <= completed.value <= n_steps or not math.isfinite(energy.value):
+            raise RuntimeError("Metal resident stepper returned an invalid state")
+        return completed.value, energy.value + self._self_energy, forces
+
+    def _destroy_plan(self, ptr, using_gpu):
+        if ptr is not None:
+            if using_gpu and self._bridge.gpu is not None:
                 self._bridge.gpu.xbt_gpu_verlet_plan_destroy(ctypes.c_void_p(ptr))
             elif self._bridge.mm is not None:
                 self._bridge.mm.xbt_verlet_plan_destroy(ctypes.c_void_p(ptr))
+
+    def close(self) -> None:
+        with self._plan_context():
+            ptr, self._ptr = self._ptr, None
+            self._destroy_plan(ptr, self._using_gpu)
 
     def __enter__(self) -> "GPUVerletPlan":
         return self

@@ -33,6 +33,8 @@ const INITIAL_FRAME_STATS: FrameStats = {
   activePalette: 'plasma',
   reversed: false,
   wsConnected: false,
+  lastDirtyAtomCount: 0,
+  lastPacketBytes: 0,
 };
 
 const INITIAL_OVERLAYS: StudioOverlaysState = {

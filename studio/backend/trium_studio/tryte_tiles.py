@@ -2488,6 +2488,7 @@ class TryteTileFullAtomSession:
                 "volume_nm3": vol_nm3,
                 "stress_zz": (lambda v: v if math.isfinite(v) else 0.0)(float(self.virial[2, 2] / max(vol_nm3, 1e-9))),
                 "mode": self.mode,
+                "certification_tier": "exploratory_interactive",
                 "backend": "tryte-27+5-all-atom",
                 "history_steps": list(self._history.keys()),
                 "multiscale": self._build_multiscale_summary(),

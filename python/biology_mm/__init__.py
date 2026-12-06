@@ -82,6 +82,7 @@ from .openff_amber_bridge import (
     parse_alphafold_plddt,
 )
 from .parameters import CustomPotential, ParameterEncoder, ParameterSpec
+from .prep import PreparedAmberSystem, prepare_biomolecular_system
 from .phase4_polarization_npt import (
     MolecularMCBarostat,
     TholePolarizationModel,
@@ -173,6 +174,7 @@ __all__ = [
     "OpenParameterSet",
     "OpenScienceEngine",
     "PLUMEDParser",
+    "PreparedAmberSystem",
     "ParameterEncoder",
     "ParameterSpec",
     "PhysicsParameters",
@@ -191,6 +193,7 @@ __all__ = [
     "WellTemperedMetadynamics",
     "XTCWriter",
     "__version__",
+    "prepare_biomolecular_system",
     "box_matrix_to_charmm_cell",
     "build_alanine_dipeptide",
     "build_lj_argon_fluid",

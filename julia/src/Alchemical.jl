@@ -1015,12 +1015,113 @@ struct BARResult
     converged::Bool
 end
 
+@inline function _bar_logaddexp(a, b)
+    largest = max(a, b)
+    return isfinite(largest) ? largest + log1p(exp(min(a, b) - largest)) : largest
+end
+
+@inline function _bar_reduced_difference(work, delta_f, beta)
+    # Subtract the common work offset before multiplying by beta.
+    difference = work - delta_f
+    return isfinite(difference) ? beta * difference : beta * work - beta * delta_f
+end
+
+@inline function _bar_scaled_deviation(work, delta_f, beta, log_ratio, p0, q0)
+    difference = work - delta_f
+    reduced = _bar_reduced_difference(work, delta_f, beta)
+    z = reduced + log_ratio
+    magnitude = abs(reduced)
+    tail = exp(-abs(z))
+    if difference >= 0.0
+        factor = p0 * (z >= 0.0 ? 1.0 : tail) / (1.0 + tail)
+    else
+        factor = q0 * (z >= 0.0 ? tail : 1.0) / (1.0 + tail)
+    end
+    # (f(z) - f(log_ratio)) / beta, using expm1 and its linear limit.
+    if magnitude == 0.0
+        return -factor * difference
+    elseif magnitude <= 1.0 && isfinite(difference)
+        return -factor * difference * (-expm1(-magnitude) / magnitude)
+    end
+    return copysign(factor * (-expm1(-magnitude)) / beta, -difference)
+end
+
+function _bar_bisect(score, lo, hi, tol, max_iter)
+    for it in 1:max_iter
+        mid = 0.5 * lo + 0.5 * hi
+        if hi - lo <= tol || mid == lo || mid == hi
+            return mid, it, true
+        end
+        value = score(mid)
+        if value < 0.0
+            lo = mid
+        elseif value > 0.0
+            hi = mid
+        else
+            return mid, it, true
+        end
+    end
+    return 0.5 * lo + 0.5 * hi, max(0, max_iter), false
+end
+
+function _bar_tail_logsum(gaps, offset)
+    result = -Inf
+    for gap in gaps
+        result = _bar_logaddexp(result, -gap - _bar_logaddexp(0.0, offset - gap))
+    end
+    return result
+end
+
+function _bar_centered_result(wf, wr, beta, tol, max_iter, log_ratio, p0)
+    nf, nr = length(wf), length(wr)
+    thresholds = vcat(wf, wr)
+    a, b = partialsort!(thresholds, nr:(nr + 1))
+    lower_gaps = [_bar_reduced_difference(a, w, beta) for w in @view(thresholds[1:nr])]
+    upper_gaps = [_bar_reduced_difference(w, b, beta) for w in @view(thresholds[(nr + 1):end])]
+    half_gap = 0.5 * _bar_reduced_difference(b, a, beta)
+    if isinf(half_gap)
+        half_gap = _bar_reduced_difference(0.5 * b, 0.5 * a, beta)
+    end
+    # Complement the nr lowest thresholds and cancel the common
+    # exp(-half_gap). The remaining log sums retain small offsets even
+    # when none of the unscaled probabilities can be represented.
+    function score(x)
+        upper = _bar_tail_logsum(upper_gaps, x - half_gap)
+        lower = _bar_tail_logsum(lower_gaps, -x - half_gap)
+        return 2.0 * x + (upper - lower)
+    end
+    radius = log(2.0 * (nf + nr))
+    x, iter, converged = _bar_bisect(score, -radius, radius, min(tol, beta * tol), max_iter)
+    center = 0.5 * a + 0.5 * b
+    offset = x + log_ratio
+    correction = offset / beta
+    delta_f = isfinite(correction) ? center + correction : (beta * center + offset) / beta
+
+    log_information = -Inf
+    deviation_norm = 0.0
+    for (gaps, direction) in ((lower_gaps, -1), (upper_gaps, 1))
+        for gap in gaps
+            z = direction * (half_gap + gap) - x
+            magnitude = abs(z)
+            tail = exp(-magnitude)
+            probability = (z >= 0.0 ? tail : 1.0) / (1.0 + tail)
+            deviation_norm = hypot(deviation_norm, probability - p0)
+            log_information = _bar_logaddexp(log_information, -magnitude - 2.0 * log1p(tail))
+        end
+    end
+    log_ideal_information = log(nf * p0)
+    log_se = log(deviation_norm) - log(beta) - 0.5 * (log_information + log_ideal_information)
+    overlap = clamp(4.0 * exp(log_information - log(nf + nr)), 0.0, 1.0)
+    return BARResult(delta_f, exp(log_se), overlap, iter, converged)
+end
+
 """
     estimate_bar(w_forward, w_reverse, beta; tol = 1e-12, max_iter = 500) -> BARResult
 
 Bennett Acceptance Ratio solving:
     ∑_i f(β w_{F, i} - C) = ∑_j f(β w_{R, j} + C)
-where C = β ΔF - log(N_R / N_F) and f(z) = 1 / (1 + exp(z)).
+where C = β ΔF - log(N_F / N_R) and f(z) = 1 / (1 + exp(z)).
+The solve uses a bracket-width tolerance `tol` in work units.
 """
 function estimate_bar(
     w_forward::AbstractVector{<:Real},
@@ -1029,71 +1130,59 @@ function estimate_bar(
     tol::Float64 = 1e-12,
     max_iter::Int = 500
 )
-    beta > 0.0 || throw(ArgumentError("beta must be positive, got $beta"))
+    b = Float64(beta)
+    isfinite(b) && b > 0.0 || throw(ArgumentError("beta must be finite and positive, got $beta"))
+    isfinite(tol) && tol >= 0.0 || throw(ArgumentError("tol must be finite and nonnegative"))
     nf = length(w_forward)
     nr = length(w_reverse)
     nf >= 1 && nr >= 1 || throw(ArgumentError("forward and reverse samples must be non-empty"))
 
-    b = Float64(beta)
     wf = Float64.(w_forward)
-    wr = Float64.(w_reverse)
+    wr = -Float64.(w_reverse)
     all(isfinite, wf) && all(isfinite, wr) || throw(ArgumentError("work samples must be finite"))
 
-    # Initial guess from FEP forward/reverse
-    fep_f = estimate_fep(wf, b).delta_f
-    fep_r = -estimate_fep(wr, b).delta_f
-    df_init = isfinite(fep_f) && isfinite(fep_r) ? 0.5 * (fep_f + fep_r) : 0.5 * (mean(wf) - mean(wr))
-    C = b * df_init - log(nr / nf)
-
-    converged = false
-    iter = 0
-    sf = 0.0
-    sr = 0.0
-
-    for it in 1:max_iter
-        iter = it
-        g_val = 0.0
-        gp_val = 0.0
-        sf = 0.0
-        sr = 0.0
-
-        for w in wf
-            z = b * w - C
-            fz = z >= 0.0 ? exp(-z) / (1.0 + exp(-z)) : 1.0 / (1.0 + exp(z))
-            dfz = fz * (1.0 - fz)
-            g_val += fz
-            gp_val += dfz
-            sf += dfz
-        end
-
-        for w in wr
-            z = b * w + C
-            fz = z >= 0.0 ? exp(-z) / (1.0 + exp(-z)) : 1.0 / (1.0 + exp(z))
-            dfz = fz * (1.0 - fz)
-            g_val -= fz
-            gp_val += dfz
-            sr += dfz
-        end
-
-        if abs(g_val) < tol * (nf + nr)
-            converged = true
-            break
-        end
-
-        gp_safe = max(gp_val, 1e-15)
-        step = clamp(g_val / gp_safe, -5.0, 5.0)
-        C -= step
-
-        if abs(step) < tol
-            converged = true
-            break
+    # At either work extremum, all forward terms are on the same
+    # side of nr/(nf+nr) and all reverse terms on the opposite side
+    # of nf/(nf+nr). The summed difference brackets zero.
+    lo = min(minimum(wf), minimum(wr))
+    hi = max(maximum(wf), maximum(wr))
+    log_ratio = log(nf / nr)
+    p0 = nr / (nf + nr)
+    if _bar_reduced_difference(hi, lo, b) > 1.0
+        return _bar_centered_result(wf, wr, b, tol, max_iter, log_ratio, p0)
+    end
+    work_scale = max(1.0, abs(lo), abs(hi))
+    q0 = nf / (nf + nr)
+    # Both states contribute to the same pooled occupancy, whose
+    # zero-work baseline sums exactly to nr.
+    function score(delta_f)
+        deviation(work) = _bar_scaled_deviation(work, delta_f, b, log_ratio, p0, q0) / work_scale
+        return sum(deviation, wf) + sum(deviation, wr)
+    end
+    delta_f, iter, converged = _bar_bisect(score, lo, hi, tol, max_iter)
+    information = 0.0
+    for works in (wf, wr)
+        for work in works
+            t = exp(-abs(_bar_reduced_difference(work, delta_f, b) + log_ratio))
+            information += t / (1.0 + t)^2
         end
     end
-
-    delta_f = (C + log(nr / nf)) / b
-    v_asymp = 1.0 / (sf + sr) - 1.0 / nf - 1.0 / nr
-    se = (1.0 / b) * sqrt(max(0.0, v_asymp))
-    overlap = clamp(4.0 * (sf + sr) / (nf + nr), 0.0, 1.0)
+    # At the root, sum(f(z) - p0) = 0, so ideal minus observed
+    # information equals the sum of squared occupancy deviations.
+    ideal_information = nf * p0
+    se = 0.0
+    if information > 0.0
+        scale = sqrt(ideal_information * information)
+        for works in (wf, wr)
+            for work in works
+                d = _bar_scaled_deviation(work, delta_f, b, log_ratio, p0, q0)
+                se = hypot(se, d / scale)
+            end
+        end
+    else
+        se = Inf
+    end
+    overlap = clamp(4.0 * information / (nf + nr), 0.0, 1.0)
 
     return BARResult(delta_f, se, overlap, iter, converged)
 end

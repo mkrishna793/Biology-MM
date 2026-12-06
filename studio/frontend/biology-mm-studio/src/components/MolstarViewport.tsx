@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from 'react';
 import '@molstar/plugin-ui/skin/light.scss';
 import { Plugin } from '@molstar/plugin-ui/plugin';
+import type { PluginUISpec } from '@molstar/plugin-ui/spec';
 import { useCreatePluginUIViewModel } from '@molstar/plugin-extension/hooks/use-ui-view-model';
 import { createViewerSpec } from '@molstar/viewer/plugin-spec';
 import { ViewerAutoPreset } from '@molstar/viewer/presets';
@@ -24,16 +25,17 @@ function hasWebGL2(): boolean {
   }
 }
 
-function createStudioViewerSpec() {
+function createStudioViewerSpec(): PluginUISpec {
   const base = createViewerSpec({
-    layoutIsExpanded: true,
+    layoutIsExpanded: false,
+    viewportShowExpand: false,
     layoutShowControls: true,
     layoutShowSequence: true,
-    layoutShowLog: true,
+    layoutShowLog: false,
     layoutShowLeftPanel: true,
     layoutShowRemoteState: true,
-    collapseLeftPanel: false,
-    collapseRightPanel: false,
+    collapseLeftPanel: true,
+    collapseRightPanel: true,
     volumeStreamingServer: 'https://www.ebi.ac.uk/pdbe/densities',
     volumeStreamingDisabled: false,
   });
@@ -63,7 +65,7 @@ function MolstarHost({
   useEffect(() => {
     let cancelled = false;
     const plugin = model.plugin;
-    const store = getOrCreateBiologyMmStudioStore(plugin);
+    let store: BiologyMmStudioStore | undefined;
 
     const attach = async () => {
       try {
@@ -77,6 +79,7 @@ function MolstarHost({
       } catch {
         // Ignore if already registered
       }
+      store = getOrCreateBiologyMmStudioStore(plugin);
       void store.initializeAndBoot();
       onStoreReady?.(store);
     };
@@ -86,7 +89,7 @@ function MolstarHost({
     return () => {
       cancelled = true;
       onStoreReady?.(null);
-      store.dispose();
+      store?.dispose();
     };
   }, [model, onStoreReady]);
 

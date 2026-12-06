@@ -410,22 +410,28 @@ class TestAllElevenFormatsUpload(unittest.TestCase):
                 self.assertEqual(data["num_atoms"], expected_n)
                 self.assertEqual(data["storage_mode"], "tryte-all-atom")
 
-        # Real AMBER protein_ligand.prmtop + protein_ligand.inpcrd pair via multipart upload
+    def test_upload_real_authored_amber_pair(self) -> None:
+        import pytest
+
         prmtop_bytes = (PROTEIN_LIGAND_DIR / "protein_ligand.prmtop").read_bytes()
         inpcrd_bytes = (PROTEIN_LIGAND_DIR / "protein_ligand.inpcrd").read_bytes()
-        res_pair = self.client.post(
-            "/api/sessions/upload?storage_mode=tryte-all-atom",
-            files=[
-                ("files", ("protein_ligand.prmtop", prmtop_bytes, "application/octet-stream")),
-                ("files", ("protein_ligand.inpcrd", inpcrd_bytes, "application/octet-stream")),
-            ],
-        )
+        files = [
+            ("files", ("protein_ligand.prmtop", prmtop_bytes, "application/octet-stream")),
+            ("files", ("protein_ligand.inpcrd", inpcrd_bytes, "application/octet-stream")),
+        ]
+        compact = self.client.post("/api/sessions/upload?storage_mode=tryte-all-atom", files=files)
+        self.assertEqual(compact.status_code, 400, compact.text)
+        self.assertIn("fixed-cell float64 dynamics", compact.json()["detail"])
+
+        pytest.importorskip("openmm")
+        res_pair = self.client.post("/api/sessions/upload", files=files)
         self.assertEqual(res_pair.status_code, 200, res_pair.text)
         pdata = res_pair.json()
         self.assertEqual(pdata["num_atoms"], 2615)
         self.assertGreater(pdata["num_bonds"], 2000)
         self.assertFalse(pdata["coords_synthesized"])
-        self.assertEqual(pdata["storage_mode"], "tryte-all-atom")
+        self.assertEqual(pdata["storage_mode"], "float64-full")
+        self.assertEqual(pdata["metrics"]["force_model"]["kind"], "authored_amber")
 
     def test_upload_paired_amber_charmm_and_json_f32_across_storage_modes(self) -> None:
         # Paired CHARMM .psf + .crd across auto, tryte-all-atom, full
@@ -577,8 +583,12 @@ class TestAllThreeEnginesFullRestAndWsAudit(unittest.TestCase):
                 "temperature": 300.0,
             },
         )
-        self.assertEqual(r.status_code, 200, f"{engine_name} POST custom-physics: {r.text}")
-        self.assertTrue(r.json().get("ok"))
+        if engine_name == "SimulationSession":
+            self.assertEqual(r.status_code, 200, f"{engine_name} POST custom-physics: {r.text}")
+            self.assertTrue(r.json().get("ok"))
+        else:
+            self.assertEqual(r.status_code, 409, f"{engine_name} POST custom-physics: {r.text}")
+            self.assertIn("float64-full", r.json()["detail"])
         r_after_cp = self.client.post(f"/api/sessions/{sid}/step", json={"n_steps": 1})
         self.assertEqual(r_after_cp.status_code, 200, f"{engine_name} step after custom-physics: {r_after_cp.text}")
 

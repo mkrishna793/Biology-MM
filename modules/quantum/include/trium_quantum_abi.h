@@ -1,8 +1,8 @@
-/* Biology-MM Phase 7 — Strictly Isolated Quantum Physics Discovery Plugin ABI.
+/* Biology-MM experimental quantum prototype ABI.
  *
  * Isolation Contract:
  *   Compiled in a separate Cargo workspace (`modules/quantum/`) to `libtrium_quantum.{so,dylib}`.
- *   Zero bytes, zero compile dependencies, and zero FLOPs in the classical engine when unloaded.
+ *   The classical engine neither links to nor loads this library.
  */
 
 #ifndef TRIUM_QUANTUM_ABI_H
@@ -16,7 +16,8 @@ extern "C" {
 
 typedef enum {
     TRIUM_QMODE_RPMD = 0,          /* 7a: Selective Ring-Polymer / Path-Integral MD (Cayley) */
-    TRIUM_QMODE_XTB = 1,           /* 7b: SCC Tight-Binding + D4 + MM Electrostatic Embedding */
+    TRIUM_QMODE_SCALAR_CHARGE = 1, /* Scalar charge equilibration and damped dispersion */
+    TRIUM_QMODE_XTB = TRIUM_QMODE_SCALAR_CHARGE, /* Legacy ABI name */
     TRIUM_QMODE_NONADIABATIC = 2,  /* 7c: Time-Reversible MASH Bloch-Sphere / FMO Exciton */
     TRIUM_QMODE_SPIN = 3           /* 7d: Open-Quantum Radical-Pair Spin Density Matrix */
 } TriumQuantumMode;

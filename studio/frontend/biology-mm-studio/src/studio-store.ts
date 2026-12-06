@@ -625,7 +625,13 @@ export class BiologyMmStudioStore {
       temperature?: number;
       dt?: number;
     },
+    companionFiles: readonly File[] = [],
   ): Promise<boolean> {
+    if (companionFiles.length > 1) {
+      this.setState({ error: 'Select one structure file or an AMBER topology and coordinate pair.' });
+      return false;
+    }
+    this.setPlaying(false);
     this.setState({
       isBusy: true,
       error: null,
@@ -635,18 +641,29 @@ export class BiologyMmStudioStore {
     });
 
     try {
-      const mode = options?.mode ?? 'metal_verlet';
+      const names = [file, ...companionFiles].map((selected) => selected.name.toLowerCase());
+      const authoredAmber = names.some((name) => /\.(prmtop|parm7)$/.test(name)) &&
+        names.some((name) => /\.(inpcrd|rst7)$/.test(name));
       const temp = options?.temperature ?? 300.0;
-      const dt = options?.dt ?? 0.002;
       const query = new URLSearchParams({
         filename: file.name,
-        mode,
+        mode: authoredAmber ? 'authored_amber' : options?.mode ?? 'metal_verlet',
         temperature: String(temp),
-        dt: String(dt),
-        storage_mode: this.state.storageMode,
+        storage_mode: authoredAmber ? 'float64-full' : this.state.storageMode,
       });
+      if (options?.dt !== undefined) query.set('dt', String(options.dt));
 
-      const buffer = await file.arrayBuffer();
+      let body: BodyInit;
+      let headers: HeadersInit | undefined;
+      if (companionFiles.length) {
+        const form = new FormData();
+        form.append('files', file);
+        form.append('files', companionFiles[0]);
+        body = form;
+      } else {
+        body = file;
+        headers = { 'Content-Type': 'application/octet-stream' };
+      }
       const res = await fetchJson<{
         session_id: string;
         title?: string;
@@ -655,20 +672,21 @@ export class BiologyMmStudioStore {
         metrics?: SimulationMetrics;
       }>(`/api/sessions/upload?${query.toString()}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: buffer,
+        headers,
+        body,
       });
 
       const sid = res.session_id;
       const title = res.title ?? file.name;
       const nAtoms = res.num_atoms ?? 0;
-      const channel = this.state.activeChannel;
+      const channel = res.metrics?.force_model?.kind === 'authored_amber' ? 'force-magnitude' : this.state.activeChannel;
       const palette = this.state.activePalette;
 
       this.setState({
         sessionId: sid,
         sessionTitle: title,
         activePresetId: null,
+        activeChannel: channel,
         colorMode: 'default',
         metrics: res.metrics ?? null,
         metricHistory: res.metrics ? [res.metrics] : [],
@@ -874,9 +892,9 @@ export class BiologyMmStudioStore {
     }
   }
 
-  async scrub(targetStep: number): Promise<void> {
+  async scrub(targetStep: number): Promise<boolean> {
     const sid = this.state.sessionId;
-    if (!sid) return;
+    if (!sid) return false;
     this.setState({ isPlaying: false });
     this.sendWsCommand({ action: 'pause' });
     try {
@@ -888,6 +906,7 @@ export class BiologyMmStudioStore {
           body: JSON.stringify({ target_step: targetStep }),
         },
       );
+      if (this.disposed || this.state.sessionId !== sid) return false;
       const m = 'metrics' in res ? res.metrics : res;
       const steps = m.history_steps ?? [];
       const maxHistory = steps.length > 0 ? steps[steps.length - 1] : targetStep;
@@ -895,8 +914,12 @@ export class BiologyMmStudioStore {
         'reversed' in res && typeof res.reversed === 'boolean' ? res.reversed : targetStep < maxHistory;
       this.setState({ isReversed: rev });
       this.pushMetrics(m);
+      return true;
     } catch (err) {
-      this.setState({ error: err instanceof Error ? err.message : 'Scrub failed' });
+      if (this.state.sessionId === sid) {
+        this.setState({ error: err instanceof Error ? err.message : 'Scrub failed' });
+      }
+      return false;
     }
   }
 

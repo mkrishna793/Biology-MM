@@ -103,9 +103,21 @@ export interface SimulationMetrics {
   box_lengths_nm: [number, number, number];
   box_origin_ang?: [number, number, number];
   volume_nm3: number;
-  stress_zz: number;
+  stress_zz: number | null;
   mode: string;
   backend: string;
+  energy_unit?: string;
+  length_unit?: string;
+  force_unit?: string;
+  force_model?: {
+    kind: string;
+    backend: string;
+    platform: string;
+    nonbonded_method: string;
+    cutoff_nm: number | null;
+    periodic: boolean;
+    initial_velocities?: 'restart' | 'thermal_draw';
+  } | null;
   history_steps: number[];
   gcmc_inserted_slots?: number[];
   gcmc_deleted_slots?: number[];

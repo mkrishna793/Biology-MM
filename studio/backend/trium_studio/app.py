@@ -12,13 +12,14 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from zipfile import ZipFile
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from biology_mm import (
     AtomicSystem,
@@ -35,7 +36,9 @@ from biology_mm import (
 from biology_mm.command_bus import TriumCommand, TriumCommandBus
 
 from .cif_builder import build_mmcif_from_session
+from .authored_amber import AuthoredAmberModel
 from .engine_core import (
+    ELEMENT_Z,
     PHYSICS_CHANNEL_NAMES,
     CubicSplineRadialTable,
     SimulationSession,
@@ -50,6 +53,7 @@ except ImportError:
     _HAS_MVS_EXPORTER = False
 
 from .multiscale import _decode_element_byte, expand_symmetry_assembly, unpack_tsym_binary
+from . import native_viewers
 from .ternary_compact import CompactSymmetryMultiscaleSession, encode_elements_uint8
 from .tryte_tiles import TryteTileFullAtomSession
 from .presets import PRESET_DEFINITIONS, create_preset_session, get_preset, list_presets
@@ -63,6 +67,12 @@ _DIST_CANDIDATES = [
     Path(__file__).resolve().parents[2] / "frontend" / "biology-mm-studio" / "dist",
 ]
 DEFAULT_DIST_DIR = next((p for p in _DIST_CANDIDATES if (p / "index.html").is_file()), _DIST_CANDIDATES[0])
+
+
+class NativeViewerLaunch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: native_viewers.ViewerMode
 
 
 class CreateSessionRequest(BaseModel):
@@ -84,6 +94,20 @@ class ScrubPayload(BaseModel):
 
 class StepPayload(BaseModel):
     n_steps: int = Field(1, ge=1, le=5000)
+
+
+class InsertMoleculePayload(BaseModel):
+    """Neutral sites and local harmonic bonds in the session's units."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    positions: List[Tuple[float, float, float]]
+    masses: List[float]
+    atomic_numbers: List[int]
+    sigma: List[float]
+    epsilon: List[float]
+    bonds: List[Tuple[int, int, float]] = Field(default_factory=list)
+    velocities: Optional[List[Tuple[float, float, float]]] = None
 
 
 class CustomPhysicsPayload(BaseModel):
@@ -131,6 +155,10 @@ class RelaxPayload(BaseModel):
     lam: float = Field(0.5, gt=0.0, le=1.0)
 
 
+class AuthoredMinimizePayload(BaseModel):
+    tolerance_kj_mol_nm: float = Field(10.0, gt=0.0, allow_inf_nan=False)
+    max_iterations: int = Field(100, ge=1, le=10000)
+
 
 
 class ScaleSystemPayload(BaseModel):
@@ -149,6 +177,7 @@ class EnhancedSamplingPayload(BaseModel):
     plumed_text: str = Field(..., min_length=3)
     one_based: bool = True
     temperature_K: float = Field(300.0, gt=0.0)
+    use_topology_bonds: bool = False
 
 
 class PhysicsParamsPayload(BaseModel):
@@ -287,6 +316,11 @@ def _require_session(manager: SessionManager, sid: str) -> ManagedSession:
     if record is None:
         raise HTTPException(status_code=404, detail=f"Session '{sid}' not found")
     return record
+
+
+def _require_generic_model(session: Any, operation: str) -> None:
+    if getattr(session, "authored_model", None) is not None:
+        raise HTTPException(status_code=409, detail=f"{operation} is unavailable for fixed-topology authored AMBER sessions")
 
 
 def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
@@ -762,9 +796,16 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
         request: Request,
         filename: str = Query("uploaded_structure.pdb"),
         mode: str = Query("metal_verlet"),
-        dt: float = Query(0.002),
+        dt: Optional[float] = Query(None, gt=0, allow_inf_nan=False),
         temperature: float = Query(300.0),
+        seed: Optional[int] = Query(None, ge=0),
         storage_mode: str = Query("auto"),
+        lj_switch_nm: Optional[float] = Query(None, gt=0, allow_inf_nan=False),
+        ewald_error_tolerance: Optional[float] = Query(None, gt=0, lt=0.5, allow_inf_nan=False),
+        platform: str = Query("Reference"),
+        constraints: str = Query("none"),
+        hydrogen_mass_amu: Optional[float] = Query(None, gt=0, allow_inf_nan=False),
+        pressure_bar: Optional[float] = Query(None, gt=0, allow_inf_nan=False),
     ) -> Dict[str, Any]:
         """Ingest raw structure bytes (.pdb, .cif/.mmcif, .gro, .xyz, .data) without JSON size bottlenecks."""
         mode_sel = str(storage_mode or "auto").strip().lower()
@@ -776,6 +817,7 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
         if mode_sel == "symmetry-compact":
             mode_sel = "auto"
         content_type = (request.headers.get("content-type") or "").lower()
+        amber_pair = None
         if "multipart/form-data" in content_type:
             form = await request.form()
             uploaded_files = []
@@ -790,10 +832,18 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
                             await val.close()
             if not uploaded_files:
                 raise HTTPException(status_code=400, detail="Empty multipart upload. Attach at least one structure file.")
+            if len(uploaded_files) > 2:
+                raise HTTPException(status_code=400, detail="Upload one structure or one topology and coordinate pair.")
             try:
                 if len(uploaded_files) == 1:
                     sys, meta = load_structure_from_bytes(uploaded_files[0][0], uploaded_files[0][1])
                 else:
+                    amber_topology = [data for data, name in uploaded_files if name.lower().endswith((".prmtop", ".parm7"))]
+                    if amber_topology:
+                        amber_restart = [data for data, name in uploaded_files if name.lower().endswith((".inpcrd", ".rst7"))]
+                        if len(amber_topology) != 1 or len(amber_restart) != 1:
+                            raise ValueError("Authored AMBER upload requires one .prmtop/.parm7 and one .inpcrd/.rst7 file")
+                        amber_pair = (amber_topology[0], amber_restart[0])
                     sys, meta = load_structure_pair_from_bytes(
                         uploaded_files[0][0],
                         uploaded_files[0][1],
@@ -812,9 +862,57 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"Failed to parse structure file '{filename}': {e}")
 
-        if mode_sel in ("tryte-all-atom", "full") or (mode_sel == "auto" and sys.n_atoms > 50_000):
+        if amber_pair is None and lj_switch_nm is not None:
+            raise HTTPException(status_code=400, detail="LJ switching requires a paired periodic authored AMBER upload")
+        if amber_pair is None and ewald_error_tolerance is not None:
+            raise HTTPException(status_code=400, detail="PME accuracy requires a paired periodic authored AMBER upload")
+        if dt is None:
+            dt = 0.0005 if amber_pair is not None else 0.002
+        if amber_pair is None and mode == "authored_amber":
+            raise HTTPException(status_code=400, detail="Authored AMBER requires an uploaded topology and restart pair")
+        if amber_pair is not None:
+            if mode_sel not in ("auto", "float64-full") or mode not in ("metal_verlet", "authored_amber"):
+                raise HTTPException(status_code=400, detail="Authored AMBER requires fixed-cell float64 dynamics")
+            if not np.isfinite(dt) or dt <= 0 or not np.isfinite(temperature) or temperature < 0:
+                raise HTTPException(status_code=400, detail="Authored AMBER requires a positive timestep and nonnegative temperature")
+            model = None
+            try:
+                model = AuthoredAmberModel.from_bytes(
+                    *amber_pair,
+                    lj_switch_nm=lj_switch_nm,
+                    ewald_error_tolerance=ewald_error_tolerance,
+                    platform=platform,
+                    constraints=constraints,
+                    hydrogen_mass_amu=hydrogen_mass_amu,
+                    pressure_bar=pressure_bar,
+                    temperature_k=temperature,
+                )
+                sim: Any = SimulationSession(
+                    sys,
+                    mode="authored_amber",
+                    dt=dt,
+                    temperature=temperature,
+                    structure_metadata=meta,
+                    authored_model=model,
+                    seed=202611 if seed is None else seed,
+                )
+            except ValueError as exc:
+                if model is not None:
+                    model.close()
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            # Preserve the uploaded coordinates. Users can inspect the initial forces before running.
+            minimization = {
+                "iterations": 0,
+                "energy_before": sim.potential_energy,
+                "energy_after": sim.potential_energy,
+                "max_force_after": float(np.max(np.linalg.norm(sim.forces, axis=1))),
+                "skipped": True,
+            }
+        elif mode_sel in ("tryte-all-atom", "full") or (mode_sel == "auto" and sys.n_atoms > 50_000):
+            if seed is not None:
+                raise HTTPException(status_code=400, detail="Explicit seeds require float64-full storage for this upload")
             charges_f32 = sys.charges.astype(np.float32) if np.any(sys.charges != 0.0) else None
-            sim: Any = TryteTileFullAtomSession(
+            sim = TryteTileFullAtomSession(
                 positions_nm=sys.positions.astype(np.float32),
                 atomic_numbers=sys.names,
                 charges=charges_f32,
@@ -834,8 +932,10 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
                 rcut=1.0,
                 alpha_dsf=0.25 if np.any(sys.charges != 0.0) else 0.0,
                 structure_metadata=meta,
+                seed=202611 if seed is None else seed,
             )
-        minimization = sim.minimize()
+        if amber_pair is None:
+            minimization = sim.minimize()
         record = manager.register_session(
             sim,
             default_channel="force-magnitude",
@@ -855,6 +955,87 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
             "metrics": metrics,
         }
 
+    @application.post("/api/sessions/prepare-amber")
+    async def prepare_amber_session(
+        request: Request,
+        filename: str = Query("input.pdb"),
+        ph: float = Query(7.0, ge=0.0, le=14.0),
+        forcefield: str = Query("amber14-all.xml"),
+        water_model: str = Query("amber14/tip3p.xml"),
+        ionic_strength_molar: float = Query(0.15, ge=0.0),
+        padding_nm: float = Query(1.0, gt=0.1),
+        platform: str = Query("auto"),
+        constraints: str = Query("hbonds"),
+        hydrogen_mass_amu: Optional[float] = Query(None, gt=0, allow_inf_nan=False),
+        pressure_bar: Optional[float] = Query(1.0, gt=0, allow_inf_nan=False),
+        dt: float = Query(0.002, gt=0, allow_inf_nan=False),
+        temperature: float = Query(300.0, ge=0.0),
+        seed: int = Query(202611, ge=0),
+    ) -> Dict[str, Any]:
+        """Repair, protonate, solvate, neutralize, and launch a certified AMBER session from PDB/mmCIF."""
+        from biology_mm.prep import prepare_biomolecular_system
+
+        body = await request.body()
+        if not body:
+            raise HTTPException(status_code=400, detail="Empty request body. Upload PDB or mmCIF bytes.")
+        model = None
+        try:
+            prepared = prepare_biomolecular_system(
+                body,
+                filename=filename,
+                ph=ph,
+                forcefield=forcefield,
+                water_model=water_model,
+                ionic_strength_molar=ionic_strength_molar,
+                padding_nm=padding_nm,
+                minimize=True,
+            )
+            sys, meta = load_structure_pair_from_bytes(
+                prepared.prmtop_bytes, "prepared.prmtop", prepared.inpcrd_bytes, "prepared.rst7"
+            )
+            amber_pair = (prepared.prmtop_bytes, prepared.inpcrd_bytes)
+            meta["title"] = f"{Path(filename).stem} ({forcefield})"
+            meta["prep_report"] = prepared.metadata
+            model = AuthoredAmberModel.from_bytes(
+                *amber_pair,
+                platform=platform,
+                constraints=constraints,
+                hydrogen_mass_amu=hydrogen_mass_amu,
+                pressure_bar=pressure_bar,
+                temperature_k=temperature,
+            )
+            sim = SimulationSession(
+                sys,
+                mode="authored_amber",
+                dt=dt,
+                temperature=temperature,
+                structure_metadata=meta,
+                authored_model=model,
+                seed=seed,
+            )
+        except Exception as exc:
+            if model is not None:
+                model.close()
+            raise HTTPException(status_code=400, detail=f"Failed to prepare AMBER system: {exc}") from exc
+
+        record = manager.register_session(
+            sim,
+            default_channel="force-magnitude",
+            default_palette="plasma",
+        )
+        metrics = sim.get_metrics()
+        metrics["session_id"] = record.session_id
+        return {
+            "session_id": record.session_id,
+            "title": meta["title"],
+            "num_atoms": sys.n_atoms,
+            "num_bonds": len(sys.bonds),
+            "storage_mode": metrics["storage_mode"],
+            "certification_tier": metrics.get("certification_tier"),
+            "prep_report": prepared.metadata,
+            "metrics": metrics,
+        }
+
     @application.get("/api/sessions/{sid}/metrics")
     async def session_metrics(sid: str) -> Dict[str, Any]:
         record = _require_session(manager, sid)
@@ -868,19 +1049,26 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
         if payload.active_channel is not None:
             if payload.active_channel not in PHYSICS_CHANNEL_NAMES:
                 raise HTTPException(status_code=400, detail=f"Unknown channel '{payload.active_channel}'")
-            record.active_channel = payload.active_channel
+            if payload.active_channel == "atomic-stress":
+                _require_generic_model(record.session, "Atomic stress")
         if payload.palette is not None:
             if payload.palette not in PALETTE_NAMES:
                 raise HTTPException(status_code=400, detail=f"Unknown palette '{payload.palette}'")
-            record.palette = payload.palette
 
-        metrics = record.session.steer(
-            temperature=payload.temperature,
-            efield_z=payload.efield_z,
-            gcmc_mu=payload.gcmc_mu,
-            strain_rate=payload.strain_rate,
-            active_channel=payload.active_channel,
-        )
+        try:
+            metrics = record.session.steer(
+                temperature=payload.temperature,
+                efield_z=payload.efield_z,
+                gcmc_mu=payload.gcmc_mu,
+                strain_rate=payload.strain_rate,
+                active_channel=payload.active_channel,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if payload.active_channel is not None:
+            record.active_channel = payload.active_channel
+        if payload.palette is not None:
+            record.palette = payload.palette
         metrics["session_id"] = sid
         manager.push_current_frame(record, metrics=metrics, reversed_step=False)
         return metrics
@@ -888,23 +1076,56 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
     @application.post("/api/sessions/{sid}/scrub")
     async def scrub_session(sid: str, payload: ScrubPayload) -> Dict[str, Any]:
         record = _require_session(manager, sid)
-        metrics, was_reverse = record.session.scrub_to_step(payload.target_step)
+        try:
+            metrics, was_reverse = manager.scrub_session(record, payload.target_step)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         metrics["session_id"] = sid
-        manager.push_current_frame(record, metrics=metrics, reversed_step=was_reverse)
         return {"metrics": metrics, "reversed": was_reverse}
 
     @application.post("/api/sessions/{sid}/step")
     async def step_session(sid: str, payload: Optional[StepPayload] = None) -> Dict[str, Any]:
         record = _require_session(manager, sid)
         n_steps = payload.n_steps if payload is not None else 1
-        metrics = record.session.step(n_steps=n_steps)
+        try:
+            metrics = await asyncio.to_thread(manager.step_session, record, n_steps)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         metrics["session_id"] = sid
-        manager.push_current_frame(record, metrics=metrics, reversed_step=False)
         return metrics
+
+    @application.post("/api/sessions/{sid}/molecules")
+    async def insert_session_molecule(sid: str, payload: InsertMoleculePayload) -> Dict[str, Any]:
+        """Insert a neutral molecule at the next available integration boundary.
+
+        Positions, masses, Lennard-Jones parameters and velocities use the
+        session's units. Each bond has two local zero-based indices and a rest
+        length. Omitted velocities are zero. The response reports the change in
+        total energy from this edit. Drift and scrub history restart at the
+        current simulation step.
+        """
+        record = _require_session(manager, sid)
+        try:
+            return await asyncio.to_thread(
+                manager.insert_molecule,
+                record,
+                positions=payload.positions,
+                masses=payload.masses,
+                atomic_numbers=payload.atomic_numbers,
+                sigma=payload.sigma,
+                epsilon=payload.epsilon,
+                bonds=payload.bonds,
+                velocities=payload.velocities,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @application.post("/api/sessions/{sid}/relax")
     async def relax_session(sid: str, payload: Optional[RelaxPayload] = None) -> Dict[str, Any]:
         record = _require_session(manager, sid)
+        _require_generic_model(record.session, "Soft-core relaxation")
         p = payload or RelaxPayload()
         report = record.session.relax_clashes(
             max_steps=p.max_steps,
@@ -917,19 +1138,45 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
         manager.push_current_frame(record, metrics=metrics, reversed_step=False)
         return {"session_id": sid, "relaxation": report, "metrics": metrics}
 
+    @application.post("/api/sessions/{sid}/minimize")
+    async def minimize_authored_session(sid: str, payload: Optional[AuthoredMinimizePayload] = None) -> Dict[str, Any]:
+        """Minimize the exact authored force field at a serialized integration boundary."""
+        record = _require_session(manager, sid)
+        options = payload or AuthoredMinimizePayload()
+
+        def run():
+            with record.lock:
+                if record.stop_event.is_set():
+                    raise HTTPException(status_code=409, detail="Simulation session is closing")
+                if getattr(record.session, "authored_model", None) is None:
+                    raise HTTPException(status_code=409, detail="Exact minimization requires an authored AMBER session")
+                try:
+                    result = record.session.minimize_authored(options.tolerance_kj_mol_nm, options.max_iterations)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                result["metrics"]["session_id"] = sid
+                try:
+                    manager.push_current_frame(record, metrics=result["metrics"])
+                except Exception as exc:
+                    record.last_error = str(exc) or repr(exc)
+                return result
+
+        return await asyncio.to_thread(run)
+
     @application.post("/api/sessions/{sid}/multiscale")
     async def set_session_multiscale(sid: str, payload: MultiscalePayload) -> Dict[str, Any]:
         record = _require_session(manager, sid)
+        _require_generic_model(record.session, "Multiscale dynamics")
         if len(payload.center_ang) != 3:
             raise HTTPException(status_code=400, detail="center_ang must be a 3-element list [x, y, z]")
-        summary = record.session.set_focus_zone(
+        summary = manager.set_focus_zone(
+            record,
             center_ang=payload.center_ang,
             aa_radius_ang=payload.aa_radius_ang,
             cg_radius_ang=payload.cg_radius_ang,
         )
         metrics = record.session.get_metrics()
         metrics["session_id"] = sid
-        manager.push_current_frame(record, metrics=metrics, reversed_step=False)
         return {"session_id": sid, "multiscale": summary, "metrics": metrics}
 
     @application.post("/api/sessions/{sid}/scale-system")
@@ -937,6 +1184,7 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
         """Replicate/scale the active molecule, protein, MOF, or crystal into an (nx x ny x nz) supercell."""
         record = _require_session(manager, sid)
         base_sim = record.session
+        _require_generic_model(base_sim, "Supercell replication")
         nx, ny, nz = int(payload.nx), int(payload.ny), int(payload.nz)
         n_copies = nx * ny * nz
 
@@ -1088,6 +1336,7 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
     @application.post("/api/sessions/{sid}/steer-atom")
     async def steer_session_atom(sid: str, payload: SteerAtomPayload) -> Dict[str, Any]:
         record = _require_session(manager, sid)
+        _require_generic_model(record.session, "Atom steering")
         if payload.target_ang is not None and len(payload.target_ang) != 3:
             raise HTTPException(status_code=400, detail="target_ang must be a 3-element list [x, y, z]")
         try:
@@ -1108,6 +1357,9 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
     @application.post("/api/sessions/{sid}/custom-physics")
     async def apply_custom_physics(sid: str, payload: CustomPhysicsPayload) -> Dict[str, Any]:
         record = _require_session(manager, sid)
+        _require_generic_model(record.session, "Custom force-model replacement")
+        if not isinstance(record.session, SimulationSession):
+            raise HTTPException(status_code=409, detail="Custom radial potentials require a float64-full Studio session")
         if payload.r_max <= payload.r_min:
             raise HTTPException(status_code=400, detail="r_max must be greater than r_min")
         try:
@@ -1128,6 +1380,8 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
 
         sim = record.session
         with sim._lock:
+            if sim.mode == "nanopore_gcmc_nemd" or sim.capacity != sim.n_real or not sim.active_mask.all():
+                raise HTTPException(status_code=409, detail="Custom radial potentials require a fixed active atom set")
             sim.custom_expr = payload.potential_expr
             sim.custom_params = params
             sim._custom_spline = spline
@@ -1144,12 +1398,12 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
         metrics = sim.get_metrics()
         metrics["session_id"] = sid
         manager.push_current_frame(record, metrics=metrics, reversed_step=False)
-        _, du_vals = spline.eval_array(r_grid)
+        potential_vals, du_vals = spline.eval_array(r_grid)
         return {
             "ok": True,
             "metrics": metrics,
             "r_grid": r_grid.tolist(),
-            "u_grid": u_grid.tolist(),
+            "u_grid": potential_vals.tolist(),
             "force_grid": (-du_vals).tolist(),
         }
 
@@ -1167,6 +1421,8 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
         channel: Optional[str] = Query(None),
     ) -> Response:
         record = _require_session(manager, sid)
+        if channel == "atomic-stress":
+            _require_generic_model(record.session, "Atomic stress")
         cif_text = build_mmcif_from_session(record.session, channel=channel or record.active_channel)
         return Response(
             content=cif_text,
@@ -1179,7 +1435,10 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
         with sim._lock:
             n_real = int(getattr(sim, "n_real", 0))
             dt_ps = float(getattr(sim, "dt", 0.002))
+            to_nm = float(getattr(sim, "coord_to_ang", 10.0)) * 0.1
             default_box = getattr(sim, "box_H", None)
+            authored = getattr(sim, "authored_model", None)
+            export_periodic_box = authored is None or authored.periodic
             raw_names = getattr(sim, "atom_names", None)
             history = getattr(sim, "_history", None)
 
@@ -1198,11 +1457,12 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
                         continue
                     if arr.ndim != 2 or arr.shape[1] != 3 or arr.shape[0] == 0:
                         continue
-                    frame_list.append(arr)
-                    b = getattr(s, "box_H", None)
-                    if b is None:
-                        b = default_box
-                    box_list.append(np.asarray(b, dtype=np.float64) if b is not None else np.zeros((3, 3), dtype=np.float64))
+                    frame_list.append(arr * to_nm)
+                    if export_periodic_box:
+                        b = getattr(s, "box_H", None)
+                        if b is None:
+                            b = default_box
+                        box_list.append(np.asarray(b, dtype=np.float64) * to_nm if b is not None else np.zeros((3, 3), dtype=np.float64))
                     step_list.append(int(getattr(s, "step", 0)))
                     time_list.append(float(getattr(s, "time_ps", 0.0)))
 
@@ -1211,7 +1471,7 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
                     target_n = frame_list[-1].shape[0]
                     keep_idx = [i for i, f in enumerate(frame_list) if f.shape[0] == target_n]
                     frames = np.stack([frame_list[i] for i in keep_idx], axis=0)
-                    boxes_raw = [box_list[i] for i in keep_idx]
+                    boxes_raw = [box_list[i] for i in keep_idx] if export_periodic_box else []
                     boxes = np.stack(boxes_raw, axis=0) if any(np.linalg.norm(b) > 0 for b in boxes_raw) else None
                     steps = np.asarray([step_list[i] for i in keep_idx], dtype=np.int64)
                     times = np.asarray([time_list[i] for i in keep_idx], dtype=np.float64)
@@ -1225,12 +1485,14 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
             if hasattr(sim, "get_positions_ang"):
                 pos_nm = np.asarray(sim.get_positions_ang(), dtype=np.float64) * 0.1
             elif hasattr(sim, "positions"):
-                pos_nm = np.asarray(sim.positions[:n_real] if n_real > 0 else sim.positions, dtype=np.float64)
+                pos_nm = np.asarray(sim.positions[:n_real] if n_real > 0 else sim.positions, dtype=np.float64) * to_nm
             elif hasattr(sim, "_positions_f32"):
-                pos_nm = np.asarray(sim._positions_f32, dtype=np.float64)
+                pos_nm = np.asarray(sim._positions_f32, dtype=np.float64) * to_nm
             else:
                 raise HTTPException(status_code=400, detail="Session does not expose atomic coordinates for trajectory export")
-            box_arr = None if default_box is None else np.asarray(default_box, dtype=np.float64)[np.newaxis, :, :]
+            box_arr = None
+            if export_periodic_box and default_box is not None:
+                box_arr = np.asarray(default_box, dtype=np.float64)[np.newaxis, :, :] * to_nm
             step_i = int(getattr(sim, "step_count", 0))
             time_i = float(getattr(sim, "time_ps", step_i * dt_ps))
             target_n = pos_nm.shape[0]
@@ -1271,37 +1533,150 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
     @application.get("/api/sessions/{sid}/export/pdb")
     async def get_export_pdb(sid: str) -> Response:
         record = _require_session(manager, sid)
-        frames, boxes, _steps, _times, _dt_ps, elems = _extract_trajectory_frames(record.session)
-        box0 = None if boxes is None else boxes[0]
-        pdb_text = write_pdb_topology(frames[0], elements=elems, box=box0, units="nm")
+        sim = record.session
+        with sim._lock:
+            if int(getattr(sim, "n_real", 0)) > 99999:
+                raise HTTPException(status_code=422, detail="PDB export supports up to 99999 atoms")
+            frames, boxes, _steps, _times, _dt_ps, elems = _extract_trajectory_frames(sim)
+            n = len(frames[0])
+            atomic_numbers = getattr(sim, "atomic_numbers", ())
+            if len(atomic_numbers) >= n:
+                symbols = {number: symbol for symbol, number in ELEMENT_Z.items() if symbol != "X"}
+                elems = [symbols.get(int(number), "") for number in atomic_numbers[:n]]
+            metadata = getattr(sim, "structure_metadata", None) or {}
+            box0 = None if boxes is None else boxes[0]
+            try:
+                pdb_text = write_pdb_topology(
+                    frames[0],
+                    elements=elems,
+                    atom_names=metadata.get("atom_names"),
+                    residue_names=metadata.get("res_names"),
+                    residue_ids=metadata.get("seq_id"),
+                    chain_ids=metadata.get("chain_ids"),
+                    record_types=metadata.get("group_pdb"),
+                    bonds=[(i, j) for i, j in getattr(sim, "bonds", ()) if i < n and j < n],
+                    box=box0,
+                    units="nm",
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         return Response(
             content=pdb_text,
             media_type="chemical/x-pdb",
             headers={"Content-Disposition": f'attachment; filename="biology-mm-{sid}.pdb"'},
         )
 
+    @application.get("/api/native-viewers")
+    async def native_viewer_status(request: Request) -> Dict[str, Any]:
+        native_viewers.local_origin(request)
+        result = {}
+        for viewer, name in native_viewers.VIEWER_NAMES.items():
+            available = native_viewers.find_viewer(viewer) is not None
+            message = f"{name} is available locally." if available else f"{name} was not found on the Studio machine. You can download a replay script."
+            result[viewer] = {"available": available, "message": message}
+        return result
+
+    @application.post("/api/sessions/{sid}/native-viewers/{viewer}")
+    async def launch_native_viewer(
+        request: Request, sid: str, viewer: native_viewers.Viewer, payload: NativeViewerLaunch,
+    ) -> Dict[str, str]:
+        origin = native_viewers.local_origin(request)
+        _require_session(manager, sid)
+        executable = native_viewers.find_viewer(viewer)
+        name = native_viewers.VIEWER_NAMES[viewer]
+        if executable is None:
+            raise HTTPException(status_code=424, detail=f"{name} was not found on the Studio machine. Download a replay script instead.")
+        try:
+            native_viewers.launch_viewer(executable, viewer, native_viewers.viewer_script(origin, sid, viewer, payload.mode))
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail=f"Studio could not start {name}.") from exc
+        return {"message": f"Started {name}. The viewer will request a {payload.mode} snapshot from Studio."}
+
+    @application.get("/api/sessions/{sid}/native-viewers/{viewer}/script")
+    async def download_native_viewer_script(
+        request: Request, sid: str, viewer: native_viewers.Viewer, mode: native_viewers.ViewerMode = Query("structure"),
+    ) -> Response:
+        origin = native_viewers.local_origin(request)
+        _require_session(manager, sid)
+        return PlainTextResponse(
+            native_viewers.viewer_script(origin, sid, viewer, mode),
+            headers={"Content-Disposition": f'attachment; filename="biology-mm-{viewer}.py"', "Cache-Control": "no-store"},
+        )
+
+    @application.get("/api/sessions/{sid}/native-viewers/snapshot")
+    async def download_native_viewer_snapshot(
+        request: Request, sid: str, mode: native_viewers.ViewerMode = Query("structure"),
+    ) -> Response:
+        native_viewers.local_origin(request)
+        session = _require_session(manager, sid).session
+        with session._lock:
+            if mode == "structure":
+                exports = {"structure.cif": (await get_structure_cif(sid, channel=None)).body}
+            else:
+                exports = {
+                    "topology.pdb": (await get_export_pdb(sid)).body,
+                    "trajectory.dcd": (await get_export_dcd(sid)).body,
+                }
+        bundle = io.BytesIO()
+        with ZipFile(bundle, mode="w") as archive:
+            for filename, data in exports.items():
+                archive.writestr(filename, data)
+        return Response(
+            bundle.getvalue(),
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="biology-mm-{mode}.zip"', "Cache-Control": "no-store"},
+        )
+
     @application.post("/api/sessions/{sid}/enhanced-sampling")
     async def configure_enhanced_sampling(sid: str, payload: EnhancedSamplingPayload) -> Dict[str, Any]:
         record = _require_session(manager, sid)
-        try:
-            suite = PLUMEDParser.from_text(
-                payload.plumed_text,
-                one_based=payload.one_based,
-                temperature_K=payload.temperature_K,
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid PLUMED-style enhanced sampling config: {exc}") from exc
-
-        frames, boxes, steps, times, _dt_ps, _elems = _extract_trajectory_frames(record.session)
-        box_curr = None if boxes is None else boxes[-1]
-        bias_e, bias_f, obs = suite.evaluate(
-            frames[-1],
-            box_nm=box_curr,
-            step=int(steps[-1]),
-            time_ps=float(times[-1]),
-            record=True,
-        )
-        setattr(record.session, "_enhanced_sampling", suite)
+        sim = record.session
+        _require_generic_model(sim, "Enhanced sampling")
+        with record.lock, sim._lock:
+            options = {}
+            if payload.use_topology_bonds:
+                if (
+                    not isinstance(sim, SimulationSession) or sim.system.units != "md"
+                    or sim.mode == "nanopore_gcmc_nemd" or sim.capacity != sim.n_real or not sim.active_mask.all()
+                ):
+                    raise HTTPException(status_code=409, detail="Connected restraints require a fixed-topology float64 MD session")
+                options = {"bonds": sim.bonds, "masses": sim.masses[: sim.n_real]}
+            try:
+                suite = PLUMEDParser.from_text(
+                    payload.plumed_text,
+                    one_based=payload.one_based,
+                    temperature_K=payload.temperature_K,
+                    **options,
+                )
+                if isinstance(sim, SimulationSession) and sim.system.units == "md":
+                    positions = sim.positions[: sim.n_real]
+                    box = sim.box_H.T
+                    step, time = sim.step_count, sim.sim_time_ps
+                else:
+                    frames, boxes, steps, times, _dt_ps, _elems = _extract_trajectory_frames(sim)
+                    positions = frames[-1]
+                    box = None if boxes is None else boxes[-1].T
+                    step, time = steps[-1], times[-1]
+                bias_e, bias_f, obs = suite.evaluate(
+                    positions, box_nm=box, step=int(step), time_ps=float(time), record=True,
+                    validate_geometry=payload.use_topology_bonds,
+                )
+            except (ValueError, IndexError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid PLUMED-style enhanced sampling config: {exc}") from exc
+            was_connected = getattr(sim, "_enhanced_sampling_topology", False)
+            sim._enhanced_sampling = suite
+            sim._enhanced_sampling_topology = payload.use_topology_bonds
+            if payload.use_topology_bonds or was_connected:
+                sim._evaluate_state(connected_bias=(bias_e, bias_f))
+                sim._initial_total_energy = sim.potential_energy + sim.kinetic_energy
+                sim._history.clear()
+                sim._history_ram_bytes = 0
+                sim._record_history()
+                record.force_keyframe = True
+                try:
+                    manager.push_current_frame(record)
+                except Exception as exc:
+                    record.last_error = str(exc) or repr(exc)
         max_bias_f = float(np.max(np.linalg.norm(bias_f, axis=1))) if bias_f.size > 0 else 0.0
         return {
             "ok": True,
@@ -1317,11 +1692,21 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
     async def update_physics_params(sid: str, payload: PhysicsParamsPayload) -> Dict[str, Any]:
         record = _require_session(manager, sid)
         sim = record.session
+        force_changes = (
+            payload.rcut, payload.efield_z, payload.gcmc_mu, payload.strain_rate,
+            payload.sigma_scale, payload.epsilon_scale, payload.charge_scale,
+        )
+        if any(value is not None for value in force_changes):
+            _require_generic_model(sim, "Force parameter editing")
+        authored = getattr(sim, "authored_model", None) is not None
         updated: Dict[str, Any] = {}
         needs_rebuild = False
         with sim._lock:
             if payload.temperature is not None:
-                sim.temperature = float(payload.temperature)
+                if authored:
+                    sim.steer(temperature=payload.temperature)
+                else:
+                    sim.temperature = float(payload.temperature)
                 updated["temperature"] = sim.temperature
             if payload.dt is not None:
                 sim.dt = float(payload.dt)
@@ -1355,7 +1740,7 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
                 sim._init_backend_resources()
             if hasattr(sim, "_evaluate_state"):
                 sim._evaluate_state()
-        if payload.temperature is not None and hasattr(sim, "steer"):
+        if not authored and payload.temperature is not None and hasattr(sim, "steer"):
             sim.steer(temperature=payload.temperature)
         metrics = sim.get_metrics()
         metrics["session_id"] = sid
@@ -1571,6 +1956,7 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
     async def configure_session_solvent(sid: str, model: str = "obc2", salt_molar: float = 0.15) -> Dict[str, Any]:
         """Toggle OBC2 GBSA implicit solvent on an active simulation session."""
         record = _require_session(manager, sid)
+        _require_generic_model(record.session, "Implicit solvent")
         if hasattr(record.session, "enable_implicit_solvent"):
             return record.session.enable_implicit_solvent(model=model, salt_molar=salt_molar)
         return {"implicit_solvent": "none", "active": False, "salt_molar": float(salt_molar)}
@@ -1579,6 +1965,7 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
     async def configure_session_hmr(sid: str, enabled: bool = True, h_mass_amu: float = 3.0) -> Dict[str, Any]:
         """Enable or disable mass-conserving HMR (4 fs timestep) on an active session."""
         record = _require_session(manager, sid)
+        _require_generic_model(record.session, "Hydrogen mass repartitioning")
         if hasattr(record.session, "enable_hmr"):
             return record.session.enable_hmr(enabled=enabled, h_mass_amu=h_mass_amu)
         return {"hmr_enabled": False, "dt_ps": float(getattr(record.session, "dt", 0.002))}
@@ -1589,6 +1976,7 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
         from biology_mm.phase5_alchemical import AlchemicalNonbondedFactor, AlchemicalSchedule
         record = _require_session(manager, sid)
         sim = record.session
+        _require_generic_model(sim, "Alchemical evaluation")
         atom_indices = [int(i) for i in payload.get("atom_indices", [])]
         lam = float(payload.get("lambda", 0.5))
         schedule_kind = str(payload.get("schedule", "staged_decouple"))
@@ -1642,8 +2030,10 @@ def create_app(dist_dir: Optional[Path] = None) -> FastAPI:
 
     def _handle_factor(cmd: TriumCommand, sim: Any) -> Dict[str, Any]:
         solvent = cmd.kwargs.get("implicit_solvent")
-        if solvent is not None and hasattr(sim, "enable_implicit_solvent"):
-            return sim.enable_implicit_solvent(str(solvent), salt_molar=float(cmd.kwargs.get("salt", 0.15)))
+        if solvent is not None:
+            _require_generic_model(sim, "Implicit solvent")
+            if hasattr(sim, "enable_implicit_solvent"):
+                return sim.enable_implicit_solvent(str(solvent), salt_molar=float(cmd.kwargs.get("salt", 0.15)))
         return {"metrics": sim.get_metrics()}
 
     def _handle_export(cmd: TriumCommand, sim: Any) -> Dict[str, Any]:
