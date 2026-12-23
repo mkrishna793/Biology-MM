@@ -1,0 +1,68 @@
+{
+  "protocol": {
+    "water_model": "amber14/tip3p.xml",
+    "force_field": "OPLS-AA",
+    "temperature_K": 300.0,
+    "pressure_bar": 1.0,
+    "rcut_nm": 0.85,
+    "timestep_ps": 0.002,
+    "n_windows": 11,
+    "equil_ps_per_window": 20.0,
+    "prod_ps_per_window": 60.0,
+    "snapshots_per_window": 150,
+    "platform": "CPU"
+  },
+  "molecules": {
+    "methane": {
+      "formula": "CH4",
+      "n_waters": 280,
+      "total_charge_e": 0.0,
+      "dg_calc_kcal": 2.1269,
+      "dg_exp_kcal": 2.0,
+      "error_kcal": 0.1269,
+      "se_kcal": 0.148,
+      "min_adjacent_overlap": 0.125,
+      "dg_solv_leg_kcal": 2.1269,
+      "dg_vac_leg_kcal": -0.0
+    },
+    "ethane": {
+      "formula": "C2H6",
+      "n_waters": 280,
+      "total_charge_e": 0.0,
+      "dg_calc_kcal": 2.291,
+      "dg_exp_kcal": 1.83,
+      "error_kcal": 0.461,
+      "se_kcal": 0.2019,
+      "min_adjacent_overlap": 0.0808,
+      "dg_solv_leg_kcal": 2.291,
+      "dg_vac_leg_kcal": -0.0
+    },
+    "methanol": {
+      "formula": "CH3OH",
+      "n_waters": 280,
+      "total_charge_e": -0.0,
+      "dg_calc_kcal": -4.3331,
+      "dg_exp_kcal": -5.11,
+      "error_kcal": 0.7769,
+      "se_kcal": 0.2099,
+      "min_adjacent_overlap": 0.0977,
+      "dg_solv_leg_kcal": -4.3331,
+      "dg_vac_leg_kcal": -0.0
+    },
+    "ethanol": {
+      "formula": "C2H5OH",
+      "n_waters": 280,
+      "total_charge_e": -0.0,
+      "dg_calc_kcal": -3.9183,
+      "dg_exp_kcal": -5.01,
+      "error_kcal": 1.0917,
+      "se_kcal": 0.2491,
+      "min_adjacent_overlap": 0.0768,
+      "dg_solv_leg_kcal": 4.608,
+      "dg_vac_leg_kcal": 8.5263
+    }
+  },
+  "rmse_kcal_mol": 0.7113,
+  "mae_kcal_mol": 0.6141,
+  "runtime_seconds": 1468.06
+}

@@ -93,6 +93,14 @@ include("ReactiveNano.jl")
 include("GrandCanonical.jl")
 include("NEMD.jl")
 include("EnhancedSampling.jl")
+include("EnsemblePhysics.jl")
+include("ShadowMonitor.jl")
+include("GroupSummary.jl")
+include("InteractionGraph.jl")
+include("AdvancedChemistryFactors.jl")
+include("MaterialsFactors.jl")
+include("WaterModels.jl")
+include("AlchemicalPME.jl")
 include("Engine.jl")
 
 using .Types
@@ -132,6 +140,14 @@ using .ReactiveNano
 using .GrandCanonical
 using .NEMD
 using .EnhancedSampling
+using .EnsemblePhysics
+using .ShadowMonitor
+using .GroupSummary
+using .InteractionGraph
+using .AdvancedChemistryFactors
+using .MaterialsFactors
+using .WaterModels
+using .AlchemicalPME
 using .Engine
 
 export Types, Factors, Neighbors, Constraints, Settle, Dynamics, Respa, Sampling, Prepare, Polarizable,
@@ -140,7 +156,9 @@ export Types, Factors, Neighbors, Constraints, Settle, Dynamics, Respa, Sampling
        ChemistryFactors, ChemistryCMAP, Chemistry, MonteCarloBarostat, WaterBox,
        TrajectoryFormat, Workflow, Alchemical,
        TriumXBT, TriumGPU, TernaryMSM, Multiscale, SymplecticTernary,
-       CustomPhysics, ReactiveNano, GrandCanonical, NEMD, EnhancedSampling, Engine
+       CustomPhysics, ReactiveNano, GrandCanonical, NEMD, EnhancedSampling,
+       EnsemblePhysics, ShadowMonitor, GroupSummary, InteractionGraph,
+       AdvancedChemistryFactors, MaterialsFactors, WaterModels, AlchemicalPME, Engine
 
 const VERSION = v"1.0.0"
 

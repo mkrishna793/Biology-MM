@@ -1,0 +1,59 @@
+{
+  "hardware": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_count": 10,
+    "gpu_device": "Apple M5",
+    "gpu_backend": "metal",
+    "unified_memory": true
+  },
+  "system": {
+    "model": "TIP3P (amber14/tip3p.xml)",
+    "n_atoms": 21384,
+    "n_waters": 7128,
+    "box_nm": [
+      6.0,
+      6.0,
+      6.0
+    ],
+    "rcut_nm": 0.85,
+    "pme_grid": [
+      64,
+      64,
+      64
+    ],
+    "dt_ps": 0.002,
+    "constraints": "SETTLE"
+  },
+  "parity_vs_openmm_reference": {
+    "openmm_version": "8.6.1",
+    "energy_openmm_ref_kj_mol": -331928.62418983993,
+    "energy_metal_kj_mol": -331930.02024636604,
+    "rel_energy_err": 4.2058937505470065e-06,
+    "rel_force_l2_err": 0.00014509465205857908,
+    "metal_terms_kj_mol": {
+      "bonds": 0.0,
+      "angles": 0.0,
+      "torsions": 0.0,
+      "pairs14": 0.0,
+      "bonded_total": 0.0,
+      "lj": 41568.7769548893,
+      "direct_coul": -347047.06731414795,
+      "recip_coul": 774.7830757432826,
+      "self_bg_coul": -1802514.4582753507,
+      "excl_coul": 1775287.9453125,
+      "pme_total": -331930.02024636604,
+      "total": -331930.02024636604
+    }
+  },
+  "benchmark": {
+    "warmup_steps": 5,
+    "measured_steps": 50,
+    "metal_pme_eval_ms": 2.1727229504904244,
+    "metal_md_ms_per_step": 2.1074058397789486,
+    "metal_ns_per_day": 81.99654605594405,
+    "openmm_cpu_md_ms_per_step": 5.295284999883734,
+    "openmm_cpu_ns_per_day": 32.63280446733162,
+    "speedup_metal_vs_openmm_cpu": 2.5127030114138673
+  }
+}

@@ -1,5 +1,17 @@
 """Biology MM Python SDK: Native Trium-XBT / Apple Metal MM acceleration and Open-Science simulation."""
 
+from .alchemical_ddg import (
+    BoreschAnchors,
+    add_boresch_restraints,
+    build_alchemical_abfe_system,
+    build_hybrid_rbfe_system,
+    rocklin_charge_correction_kj_mol,
+    run_abfe_cycle,
+    run_hrex_leg,
+    run_rbfe_ddg_cycle,
+    select_boresch_anchors,
+    solve_perturbation_network_mle,
+)
 from .alphafold_pipeline import (
     ATLASFlexibilityReport,
     AlphaFoldEntry,
@@ -41,6 +53,14 @@ from .enhanced_sampling import (
     SteeredMDBias,
     UmbrellaBias,
     WellTemperedMetadynamics,
+)
+from .ligand_prep import (
+    AtomMapping,
+    ParameterizedLigand,
+    PreparedComplex,
+    map_ligands_mcs,
+    parameterize_ligand_smiles,
+    prepare_protein_ligand_complex,
 )
 from .native import (
     CSAResult,
@@ -119,9 +139,11 @@ __version__ = "3.1.0"
 
 __all__ = [
     "ATLASFlexibilityReport",
+    "AtomMapping",
     "ActiveZoneBondedTopology",
     "AlchemicalNonbondedFactor",
     "AlchemicalSchedule",
+    "BoreschAnchors",
     "MolecularMCBarostat",
     "TholePolarizationModel",
     "VirtualSite",
@@ -174,7 +196,9 @@ __all__ = [
     "OpenParameterSet",
     "OpenScienceEngine",
     "PLUMEDParser",
+    "ParameterizedLigand",
     "PreparedAmberSystem",
+    "PreparedComplex",
     "ParameterEncoder",
     "ParameterSpec",
     "PhysicsParameters",
@@ -193,7 +217,19 @@ __all__ = [
     "WellTemperedMetadynamics",
     "XTCWriter",
     "__version__",
+    "add_boresch_restraints",
+    "build_alchemical_abfe_system",
+    "build_hybrid_rbfe_system",
+    "map_ligands_mcs",
+    "parameterize_ligand_smiles",
     "prepare_biomolecular_system",
+    "prepare_protein_ligand_complex",
+    "rocklin_charge_correction_kj_mol",
+    "run_abfe_cycle",
+    "run_hrex_leg",
+    "run_rbfe_ddg_cycle",
+    "select_boresch_anchors",
+    "solve_perturbation_network_mle",
     "box_matrix_to_charmm_cell",
     "build_alanine_dipeptide",
     "build_lj_argon_fluid",

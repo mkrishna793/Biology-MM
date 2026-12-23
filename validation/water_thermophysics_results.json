@@ -1,0 +1,77 @@
+{
+  "protocol": {
+    "platform": "CPU",
+    "temperature_K": 300.0,
+    "pressure_bar": 1.0,
+    "cutoff_nm": 0.85,
+    "timestep_ps": 0.002,
+    "equil_ps": 50.0,
+    "prod_ps": 200.0,
+    "n_frames": 1000,
+    "n_blocks": 5,
+    "msd_fit_ps": [
+      10.0,
+      60.0
+    ]
+  },
+  "total_runtime_s": 819.85,
+  "models": {
+    "TIP4P-Ew": {
+      "n_waters": 244,
+      "box_mean_nm": 1.94304,
+      "max_frame_o_step_nm": 0.26635,
+      "density_g_cm3": 0.99517,
+      "density_se_g_cm3": 0.00097,
+      "lit_density_g_cm3": 0.995,
+      "oo_rdf_first_peak_nm": 0.275,
+      "oo_rdf_first_peak_g": 3.177,
+      "delta_h_vap_kj_mol": 48.866,
+      "delta_h_vap_se_kj_mol": 0.019,
+      "lit_delta_h_vap_kj_mol": 44.3,
+      "D_pbc_1e5_cm2_s": 2.2033,
+      "D_inf_1e5_cm2_s": 2.6357,
+      "lit_viscosity_mpa_s": 0.742,
+      "dielectric_eps": 69.14,
+      "dielectric_eps_se": 10.44,
+      "runtime_s": 143.77
+    },
+    "OPC": {
+      "n_waters": 244,
+      "box_mean_nm": 1.94278,
+      "max_frame_o_step_nm": 0.26042,
+      "density_g_cm3": 0.99563,
+      "density_se_g_cm3": 0.00137,
+      "lit_density_g_cm3": 0.997,
+      "oo_rdf_first_peak_nm": 0.281,
+      "oo_rdf_first_peak_g": 3.199,
+      "delta_h_vap_kj_mol": 53.816,
+      "delta_h_vap_se_kj_mol": 0.04,
+      "lit_delta_h_vap_kj_mol": 44.3,
+      "D_pbc_1e5_cm2_s": 1.8772,
+      "D_inf_1e5_cm2_s": 2.2839,
+      "lit_viscosity_mpa_s": 0.789,
+      "dielectric_eps": 56.74,
+      "dielectric_eps_se": 4.9,
+      "runtime_s": 297.0
+    },
+    "TIP4P/2005": {
+      "n_waters": 244,
+      "box_mean_nm": 1.94241,
+      "max_frame_o_step_nm": 0.24444,
+      "density_g_cm3": 0.9962,
+      "density_se_g_cm3": 0.00161,
+      "lit_density_g_cm3": 0.997,
+      "oo_rdf_first_peak_nm": 0.279,
+      "oo_rdf_first_peak_g": 3.213,
+      "delta_h_vap_kj_mol": 50.26,
+      "delta_h_vap_se_kj_mol": 0.019,
+      "lit_delta_h_vap_kj_mol": 44.8,
+      "D_pbc_1e5_cm2_s": 1.7348,
+      "D_inf_1e5_cm2_s": 2.1102,
+      "lit_viscosity_mpa_s": 0.855,
+      "dielectric_eps": 46.9,
+      "dielectric_eps_se": 7.22,
+      "runtime_s": 367.45
+    }
+  }
+}

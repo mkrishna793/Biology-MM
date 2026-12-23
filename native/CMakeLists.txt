@@ -118,11 +118,13 @@ if(TRIUM_ENABLE_METAL AND APPLE)
     enable_language(OBJCXX)
     add_library(trium_gpu_bridge SHARED
         src/trium_gpu_metal.mm
+        src/trium_gpu_biomol_metal.mm
     )
     target_compile_options(trium_gpu_bridge PRIVATE -O3)
     target_link_libraries(trium_gpu_bridge PRIVATE
         "-framework Metal"
         "-framework Foundation"
+        "-framework Accelerate"
         Threads::Threads
     )
 endif()

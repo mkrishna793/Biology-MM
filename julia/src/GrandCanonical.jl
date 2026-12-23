@@ -1278,4 +1278,522 @@ function run_constant_ph!(sampler::ConstantPHSampler, energy_fn, n_steps::Int;
     )
 end
 
+# ==============================================================================
+# 9. Rigid-Molecule GCMC (Full-Box & Buried-Pocket Subvolume Modes)
+# ==============================================================================
+
+export reservoir_activity, RigidGCMCMove, RigidMoleculeGCMC,
+       sample_rigid_molecule!, sample_rigid_molecule,
+       adams_b, gcmc_rigid_step!
+
+const _R_KJ_MOL_K = 0.00831446261815324  # kJ / (mol · K)
+
+"""
+    reservoir_activity(density_nm3_inv, excess_mu_kj_mol, temperature_k) -> Float64
+
+Return reservoir thermodynamic activity `z = ρ exp(μ_ex / RT)` in `nm⁻³`.
+"""
+function reservoir_activity(density_nm3_inv::Real,
+                            excess_mu_kj_mol::Real,
+                            temperature_k::Real)::Float64
+    rho = Float64(density_nm3_inv)
+    mu_ex = Float64(excess_mu_kj_mol)
+    T = Float64(temperature_k)
+    (isfinite(rho) && rho > 0.0) || throw(ArgumentError("density_nm3_inv must be positive and finite"))
+    isfinite(mu_ex) || throw(ArgumentError("excess_mu_kj_mol must be finite"))
+    (isfinite(T) && T > 0.0) || throw(ArgumentError("temperature_k must be positive and finite"))
+    rt = _R_KJ_MOL_K * T
+    return exp(log(rho) + mu_ex / rt)
+end
+
+"""
+    RigidGCMCMove(molecules, accepted, insertion, log_acceptance, delta_energy)
+
+Outcome of one rigid-molecule GCMC trial move (`molecules` has shape `3 × S × N_mol`).
+"""
+struct RigidGCMCMove
+    molecules::Array{Float64,3}
+    accepted::Bool
+    insertion::Bool
+    log_acceptance::Float64
+    delta_energy::Float64
+end
+
+"""
+    RigidMoleculeGCMC(template, temperature_k, activity_nm3_inv, energy_fn;
+                      template_charges=nothing,
+                      pocket_center=nothing, pocket_radius_nm=nothing,
+                      farkas_host_positions=nothing, hard_core_radius=0.0)
+
+Grand canonical Monte Carlo sampler for a rigid neutral polyatomic guest
+(`template` of shape `3 × S`), supporting both full periodic-box sampling and
+spherical buried-pocket subvolume sampling (`pocket_center`, `pocket_radius_nm`),
+optional Farkas hard-core pre-screening against host and guest sites, exact
+Haar-uniform `SO(3)` rotations, and optional rigid displace+rotate moves.
+"""
+struct RigidMoleculeGCMC{F}
+    template::Matrix{Float64}
+    temperature_k::Float64
+    rt::Float64
+    activity_nm3_inv::Float64
+    log_z::Float64
+    energy_fn::F
+    template_charges::Union{Nothing,Vector{Float64}}
+    pocket_center::Union{Nothing,NTuple{3,Float64}}
+    pocket_radius_nm::Union{Nothing,Float64}
+    farkas_host_positions::Union{Nothing,Matrix{Float64}}
+    hard_core_radius::Float64
+    function RigidMoleculeGCMC(template::AbstractMatrix{<:Real},
+                               temperature_k::Real,
+                               activity_nm3_inv::Real,
+                               energy_fn::F;
+                               template_charges::Union{Nothing,AbstractVector{<:Real}} = nothing,
+                               pocket_center::Union{Nothing,NTuple{3,<:Real},AbstractVector{<:Real}} = nothing,
+                               pocket_radius_nm::Union{Nothing,Real} = nothing,
+                               farkas_host_positions::Union{Nothing,AbstractMatrix{<:Real}} = nothing,
+                               hard_core_radius::Real = 0.0) where {F}
+        size(template, 1) == 3 && size(template, 2) >= 1 ||
+            throw(DimensionMismatch("template must be 3 × S with S >= 1, got $(size(template))"))
+        all(isfinite, template) || throw(ArgumentError("template coordinates must be finite"))
+        T = Float64(temperature_k)
+        z = Float64(activity_nm3_inv)
+        (isfinite(T) && T > 0.0) || throw(ArgumentError("temperature_k must be positive and finite"))
+        (isfinite(z) && z > 0.0) || throw(ArgumentError("activity_nm3_inv must be positive and finite"))
+
+        S = size(template, 2)
+        tmpl = Matrix{Float64}(template)
+        cm = mean(tmpl; dims = 2)
+        tmpl .-= cm
+
+        q_chg = if template_charges === nothing
+            nothing
+        else
+            length(template_charges) == S ||
+                throw(DimensionMismatch("template_charges length $(length(template_charges)) != S=$S"))
+            qv = Float64.(collect(template_charges))
+            all(isfinite, qv) || throw(ArgumentError("template_charges must be finite"))
+            abs(sum(qv)) <= 1e-10 ||
+                throw(ArgumentError("rigid guest molecule must be net-neutral (sum=$(sum(qv)))"))
+            qv
+        end
+
+        if (pocket_center === nothing) != (pocket_radius_nm === nothing)
+            throw(ArgumentError("pocket_center and pocket_radius_nm must either both be provided or both be nothing"))
+        end
+        pc = if pocket_center === nothing
+            nothing
+        else
+            length(pocket_center) == 3 ||
+                throw(DimensionMismatch("pocket_center must have 3 coordinates"))
+            pt = (Float64(pocket_center[1]), Float64(pocket_center[2]), Float64(pocket_center[3]))
+            all(isfinite, pt) || throw(ArgumentError("pocket_center must be finite"))
+            pt
+        end
+        pr = if pocket_radius_nm === nothing
+            nothing
+        else
+            r = Float64(pocket_radius_nm)
+            (isfinite(r) && r > 0.0) ||
+                throw(ArgumentError("pocket_radius_nm must be positive and finite"))
+            r
+        end
+
+        qh = if farkas_host_positions === nothing
+            nothing
+        else
+            size(farkas_host_positions, 1) == 3 ||
+                throw(DimensionMismatch("farkas_host_positions must be 3 × N_host"))
+            all(isfinite, farkas_host_positions) ||
+                throw(ArgumentError("farkas_host_positions must be finite"))
+            Matrix{Float64}(farkas_host_positions)
+        end
+        hcr = Float64(hard_core_radius)
+        (isfinite(hcr) && hcr >= 0.0) ||
+            throw(ArgumentError("hard_core_radius must be non-negative and finite"))
+
+        new{F}(tmpl, T, _R_KJ_MOL_K * T, z, log(z), energy_fn, q_chg, pc, pr, qh, hcr)
+    end
+end
+
+@inline function _rigid_box(box::Types.OrthorhombicBox)::Types.OrthorhombicBox
+    return box
+end
+
+@inline function _rigid_box(box::Types.TriclinicBox)::Types.TriclinicBox
+    return box
+end
+
+@inline function _rigid_box(box::AbstractMatrix{<:Real})::Types.TriclinicBox
+    return Types.TriclinicBox(box)
+end
+
+@inline function _rigid_box(box::Union{NTuple{3,<:Real},AbstractVector{<:Real}})::Types.OrthorhombicBox
+    length(box) == 3 || throw(DimensionMismatch("box lengths must have length 3"))
+    return Types.OrthorhombicBox(Float64.(collect(box)))
+end
+
+@inline _rigid_box(box::Types.NoBox) =
+    throw(Types.UnsupportedGeometry("RigidMoleculeGCMC requires a periodic box"))
+
+"""
+    adams_b(sampler::RigidMoleculeGCMC, volume_nm3) -> Float64
+
+Dimensionless Adams parameter `B = ln(z V)`.
+"""
+function adams_b(sampler::RigidMoleculeGCMC, volume_nm3::Real)::Float64
+    V = Float64(volume_nm3)
+    (isfinite(V) && V > 0.0) || throw(ArgumentError("volume_nm3 must be positive and finite"))
+    return sampler.log_z + log(V)
+end
+
+@inline function _haar_rotation(rng::AbstractRNG)::NTuple{9,Float64}
+    w = randn(rng); x = randn(rng); y = randn(rng); z = randn(rng)
+    nrm = sqrt(w * w + x * x + y * y + z * z)
+    while nrm == 0.0
+        w = randn(rng); x = randn(rng); y = randn(rng); z = randn(rng)
+        nrm = sqrt(w * w + x * x + y * y + z * z)
+    end
+    inv_n = 1.0 / nrm
+    w *= inv_n; x *= inv_n; y *= inv_n; z *= inv_n
+    return (
+        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z),       2.0 * (x * z + w * y),
+        2.0 * (x * y + w * z),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x),
+        2.0 * (x * z - w * y),       2.0 * (y * z + w * x),       1.0 - 2.0 * (x * x + y * y)
+    )
+end
+
+@inline function _sample_pocket_center(center::NTuple{3,Float64},
+                                       radius::Float64,
+                                       rng::AbstractRNG)::NTuple{3,Float64}
+    dx = randn(rng); dy = randn(rng); dz = randn(rng)
+    nrm = sqrt(dx * dx + dy * dy + dz * dz)
+    while nrm == 0.0
+        dx = randn(rng); dy = randn(rng); dz = randn(rng)
+        nrm = sqrt(dx * dx + dy * dy + dz * dz)
+    end
+    r = radius * cbrt(rand(rng)) / nrm
+    return (center[1] + r * dx, center[2] + r * dy, center[3] + r * dz)
+end
+
+"""
+    sample_rigid_molecule!(out, sampler::RigidMoleculeGCMC, box, rng) -> Matrix{Float64}
+
+Populate `3 × S` matrix `out` with a uniformly sampled center (full box or
+spherical pocket) and Haar-uniform `SO(3)` rotation of `sampler.template`.
+"""
+function sample_rigid_molecule!(out::AbstractMatrix{Float64},
+                                sampler::RigidMoleculeGCMC,
+                                box,
+                                rng::AbstractRNG)
+    S = size(sampler.template, 2)
+    size(out) == (3, S) || throw(DimensionMismatch("out must be 3 × $S, got $(size(out))"))
+    pbox = _rigid_box(box)
+    center = sampler.pocket_center === nothing ?
+             _sample_uniform_box(pbox, rng) :
+             _sample_pocket_center(sampler.pocket_center, sampler.pocket_radius_nm::Float64, rng)
+    r11, r12, r13, r21, r22, r23, r31, r32, r33 = _haar_rotation(rng)
+    tmpl = sampler.template
+    @inbounds for s in 1:S
+        tx = tmpl[1, s]; ty = tmpl[2, s]; tz = tmpl[3, s]
+        out[1, s] = center[1] + r11 * tx + r12 * ty + r13 * tz
+        out[2, s] = center[2] + r21 * tx + r22 * ty + r23 * tz
+        out[3, s] = center[3] + r31 * tx + r32 * ty + r33 * tz
+    end
+    return out
+end
+
+function sample_rigid_molecule(sampler::RigidMoleculeGCMC, box, rng::AbstractRNG)::Matrix{Float64}
+    out = Matrix{Float64}(undef, 3, size(sampler.template, 2))
+    return sample_rigid_molecule!(out, sampler, box, rng)
+end
+
+@inline function _mic_delta(box::Types.OrthorhombicBox, a::NTuple{3,Float64}, b::NTuple{3,Float64})
+    L = box.L
+    dx = a[1] - b[1]; dy = a[2] - b[2]; dz = a[3] - b[3]
+    return (dx - L[1] * round(dx / L[1]),
+            dy - L[2] * round(dy / L[2]),
+            dz - L[3] * round(dz / L[3]))
+end
+
+@inline function _mic_delta(box::Types.TriclinicBox, a::NTuple{3,Float64}, b::NTuple{3,Float64})
+    tmp = [a[1] b[1]; a[2] b[2]; a[3] b[3]]
+    d = Types.unwrap_displacement(box, tmp, 1, 2)
+    return (d.x, d.y, d.z)
+end
+
+function _is_rigid_match(template::Matrix{Float64}, mol::AbstractMatrix{Float64})::Bool
+    S = size(template, 2)
+    S == 1 && return true
+    cm = mean(mol; dims = 2)
+    centered = mol .- cm
+    # Kabsch alignment with proper rotation check (det > 0)
+    F = svd(template * transpose(centered))
+    U = Matrix(F.U)
+    Vt = Matrix(F.Vt)
+    if det(U * Vt) < 0.0
+        U[:, end] .*= -1.0
+    end
+    R_fit = transpose(U * Vt)
+    diff_max = maximum(abs, R_fit * template .- centered)
+    return diff_max <= 1e-6
+end
+
+function _whole_and_validate(sampler::RigidMoleculeGCMC,
+                             molecules::Array{Float64,3},
+                             pbox::Types.AbstractBox)::Array{Float64,3}
+    S = size(sampler.template, 2)
+    size(molecules, 1) == 3 && size(molecules, 2) == S ||
+        throw(DimensionMismatch("molecules must have shape (3, $S, N_mol), got $(size(molecules))"))
+    all(isfinite, molecules) || throw(ArgumentError("molecules contains non-finite coordinates"))
+    N = size(molecules, 3)
+    out = copy(molecules)
+    @inbounds for m in 1:N
+        mol = view(out, :, :, m)
+        if !_is_rigid_match(sampler.template, mol)
+            # Reconstruct across periodic boundary relative to site 1
+            p1 = (mol[1, 1], mol[2, 1], mol[3, 1])
+            for s in 2:S
+                ps = (mol[1, s], mol[2, s], mol[3, s])
+                dx, dy, dz = _mic_delta(pbox, ps, p1)
+                mol[1, s] = p1[1] + dx
+                mol[2, s] = p1[2] + dy
+                mol[3, s] = p1[3] + dz
+            end
+            _is_rigid_match(sampler.template, mol) ||
+                throw(ArgumentError("guest molecule $m does not match the rigid template"))
+        end
+        if sampler.pocket_center === nothing
+            cx = mean(view(mol, 1, :)); cy = mean(view(mol, 2, :)); cz = mean(view(mol, 3, :))
+            wx, wy, wz = _wrap_pos(pbox, (cx, cy, cz))
+            dx = wx - cx; dy = wy - cy; dz = wz - cz
+            for s in 1:S
+                mol[1, s] += dx
+                mol[2, s] += dy
+                mol[3, s] += dz
+            end
+        end
+    end
+    return out
+end
+
+function _rigid_steric_feasible(sampler::RigidMoleculeGCMC,
+                                cand::AbstractMatrix{Float64},
+                                molecules::Array{Float64,3},
+                                pbox::Types.AbstractBox;
+                                skip_mol::Int = 0)::Bool
+    r_min = sampler.hard_core_radius
+    r_min <= 0.0 && return true
+    S = size(cand, 2)
+    N = size(molecules, 3)
+    has_host = sampler.farkas_host_positions !== nothing && !isempty(sampler.farkas_host_positions)
+    # Build guest matrix excluding skip_mol if N > 0
+    q_other = if N == 0 || (N == 1 && skip_mol == 1)
+        zeros(Float64, 3, 0)
+    elseif skip_mol == 0
+        reshape(molecules, 3, S * N)
+    else
+        keep = S * (N - 1)
+        buf = Matrix{Float64}(undef, 3, keep)
+        col = 1
+        @inbounds for m in 1:N
+            m == skip_mol && continue
+            for s in 1:S
+                buf[1, col] = molecules[1, s, m]
+                buf[2, col] = molecules[2, s, m]
+                buf[3, col] = molecules[3, s, m]
+                col += 1
+            end
+        end
+        buf
+    end
+
+    @inbounds for s in 1:S
+        pos = (cand[1, s], cand[2, s], cand[3, s])
+        if has_host
+            cert_h = farkas_steric_screen(pos, sampler.farkas_host_positions::Matrix{Float64}, pbox, r_min)
+            cert_h.feasible || return false
+        end
+        if !isempty(q_other)
+            cert_g = farkas_steric_screen(pos, q_other, pbox, r_min)
+            cert_g.feasible || return false
+        end
+    end
+    return true
+end
+
+function _eval_rigid_energy(sampler::RigidMoleculeGCMC,
+                            molecules::Array{Float64,3},
+                            box)::Float64
+    res = sampler.energy_fn(copy(molecules), box)
+    u = Float64(hasproperty(res, :energy) ? getproperty(res, :energy) : res)
+    isfinite(u) || throw(ArgumentError("energy_fn returned non-finite value $u"))
+    return u
+end
+
+@inline function _in_pocket(center::NTuple{3,Float64}, radius::Float64,
+                            mol::AbstractMatrix{Float64}, pbox::Types.AbstractBox)::Bool
+    cx = mean(view(mol, 1, :)); cy = mean(view(mol, 2, :)); cz = mean(view(mol, 3, :))
+    dx, dy, dz = _mic_delta(pbox, (cx, cy, cz), center)
+    return (dx * dx + dy * dy + dz * dz) <= radius * radius
+end
+
+function _rodrigues_rotate!(mol_out::Matrix{Float64}, mol_in::AbstractMatrix{Float64},
+                            c_old::NTuple{3,Float64}, c_new::NTuple{3,Float64},
+                            axis::NTuple{3,Float64}, theta::Float64)
+    S = size(mol_in, 2)
+    ct = cos(theta)
+    st = sin(theta)
+    omc = 1.0 - ct
+    ux, uy, uz = axis
+    @inbounds for s in 1:S
+        vx = mol_in[1, s] - c_old[1]
+        vy = mol_in[2, s] - c_old[2]
+        vz = mol_in[3, s] - c_old[3]
+        dot_u = ux * vx + uy * vy + uz * vz
+        cx = uy * vz - uz * vy
+        cy = uz * vx - ux * vz
+        cz = ux * vy - uy * vx
+        mol_out[1, s] = c_new[1] + vx * ct + cx * st + ux * dot_u * omc
+        mol_out[2, s] = c_new[2] + vy * ct + cy * st + uy * dot_u * omc
+        mol_out[3, s] = c_new[3] + vz * ct + cz * st + uz * dot_u * omc
+    end
+    return mol_out
+end
+
+"""
+    gcmc_rigid_step!(sampler::RigidMoleculeGCMC, molecules, box, rng;
+                     p_displace=0.0, max_disp=0.05, max_rot=0.2) -> RigidGCMCMove
+
+Perform one rigid-molecule GCMC trial step (equal-probability insertion/deletion
+with probability `1 - p_displace`, or rigid translation + rotation with
+probability `p_displace`). Supports both full-box and buried-pocket modes with
+exact detailed balance.
+"""
+function gcmc_rigid_step!(sampler::RigidMoleculeGCMC,
+                          molecules::Array{Float64,3},
+                          box,
+                          rng::AbstractRNG;
+                          p_displace::Real = 0.0,
+                          max_disp::Real = 0.05,
+                          max_rot::Real = 0.2)::RigidGCMCMove
+    pd = Float64(p_displace)
+    md = Float64(max_disp)
+    mr = Float64(max_rot)
+    (isfinite(pd) && 0.0 <= pd <= 1.0) || throw(ArgumentError("p_displace must be in [0, 1]"))
+    (isfinite(md) && md >= 0.0) || throw(ArgumentError("max_disp must be non-negative"))
+    (isfinite(mr) && mr >= 0.0) || throw(ArgumentError("max_rot must be non-negative"))
+
+    pbox = _rigid_box(box)
+    old = _whole_and_validate(sampler, molecules, pbox)
+    S = size(sampler.template, 2)
+    N = size(old, 3)
+
+    pocket_mode = sampler.pocket_center !== nothing
+    active_indices = if pocket_mode
+        pc = sampler.pocket_center::NTuple{3,Float64}
+        pr = sampler.pocket_radius_nm::Float64
+        Int[m for m in 1:N if _in_pocket(pc, pr, view(old, :, :, m), pbox)]
+    else
+        collect(1:N)
+    end
+    N_act = length(active_indices)
+    V_act = pocket_mode ? (4.0 / 3.0) * pi * (sampler.pocket_radius_nm::Float64)^3 : Types.box_volume(pbox)
+
+    if pd > 0.0 && rand(rng) < pd
+        # Rigid displace + rotate move
+        N_act == 0 && return RigidGCMCMove(copy(molecules), false, false, -Inf, 0.0)
+        m_idx = active_indices[rand(rng, 1:N_act)]
+        mol_old = view(old, :, :, m_idx)
+        c_old = (mean(view(mol_old, 1, :)), mean(view(mol_old, 2, :)), mean(view(mol_old, 3, :)))
+        c_raw = (c_old[1] + (2.0 * rand(rng) - 1.0) * md,
+                 c_old[2] + (2.0 * rand(rng) - 1.0) * md,
+                 c_old[3] + (2.0 * rand(rng) - 1.0) * md)
+        c_new = pocket_mode ? c_raw : _wrap_pos(pbox, c_raw)
+        if pocket_mode
+            pc = sampler.pocket_center::NTuple{3,Float64}
+            pr = sampler.pocket_radius_nm::Float64
+            dx, dy, dz = _mic_delta(pbox, c_new, pc)
+            if dx * dx + dy * dy + dz * dz > pr * pr
+                return RigidGCMCMove(copy(molecules), false, false, -Inf, 0.0)
+            end
+        end
+        ax = randn(rng); ay = randn(rng); az = randn(rng)
+        anrm = sqrt(ax * ax + ay * ay + az * az)
+        while anrm == 0.0
+            ax = randn(rng); ay = randn(rng); az = randn(rng)
+            anrm = sqrt(ax * ax + ay * ay + az * az)
+        end
+        axis = (ax / anrm, ay / anrm, az / anrm)
+        theta = (2.0 * rand(rng) - 1.0) * mr
+        cand = Matrix{Float64}(undef, 3, S)
+        _rodrigues_rotate!(cand, mol_old, c_old, c_new, axis, theta)
+
+        if !_rigid_steric_feasible(sampler, cand, old, pbox; skip_mol = m_idx)
+            return RigidGCMCMove(copy(molecules), false, false, -Inf, Inf)
+        end
+
+        trial = copy(old)
+        copyto!(view(trial, :, :, m_idx), cand)
+        u_old = _eval_rigid_energy(sampler, old, box)
+        u_new = _eval_rigid_energy(sampler, trial, box)
+        dU = u_new - u_old
+        log_acc = min(0.0, -dU / sampler.rt)
+        accepted = log(rand(rng)) < log_acc
+        return RigidGCMCMove(accepted ? trial : copy(molecules), accepted, false, log_acc, dU)
+    end
+
+    # Equal-probability insertion / deletion
+    insertion = rand(rng) < 0.5
+    B = adams_b(sampler, V_act)
+    if insertion
+        cand = sample_rigid_molecule(sampler, box, rng)
+        if !_rigid_steric_feasible(sampler, cand, old, pbox)
+            return RigidGCMCMove(copy(molecules), false, true, -Inf, Inf)
+        end
+        trial = Array{Float64,3}(undef, 3, S, N + 1)
+        if N > 0
+            copyto!(view(trial, :, :, 1:N), old)
+        end
+        copyto!(view(trial, :, :, N + 1), cand)
+        u_old = _eval_rigid_energy(sampler, old, box)
+        u_new = _eval_rigid_energy(sampler, trial, box)
+        dU = u_new - u_old
+        log_acc = min(0.0, B - log(N_act + 1) - dU / sampler.rt)
+        accepted = log(rand(rng)) < log_acc
+        return RigidGCMCMove(accepted ? trial : copy(molecules), accepted, true, log_acc, dU)
+    else
+        N_act == 0 && return RigidGCMCMove(copy(molecules), false, false, -Inf, 0.0)
+        m_idx = active_indices[rand(rng, 1:N_act)]
+        trial = Array{Float64,3}(undef, 3, S, N - 1)
+        if m_idx > 1
+            copyto!(view(trial, :, :, 1:(m_idx - 1)), view(old, :, :, 1:(m_idx - 1)))
+        end
+        if m_idx < N
+            copyto!(view(trial, :, :, m_idx:(N - 1)), view(old, :, :, (m_idx + 1):N))
+        end
+        u_old = _eval_rigid_energy(sampler, old, box)
+        u_new = _eval_rigid_energy(sampler, trial, box)
+        dU = u_new - u_old
+        log_acc = min(0.0, log(N_act) - B - dU / sampler.rt)
+        accepted = log(rand(rng)) < log_acc
+        return RigidGCMCMove(accepted ? trial : copy(molecules), accepted, false, log_acc, dU)
+    end
+end
+
+function gcmc_rigid_step!(sampler::RigidMoleculeGCMC,
+                          molecules::AbstractVector{<:AbstractMatrix{<:Real}},
+                          box,
+                          rng::AbstractRNG;
+                          kwargs...)::RigidGCMCMove
+    S = size(sampler.template, 2)
+    N = length(molecules)
+    arr = Array{Float64,3}(undef, 3, S, N)
+    for m in 1:N
+        size(molecules[m]) == (3, S) ||
+            throw(DimensionMismatch("molecule $m must be 3 × $S"))
+        copyto!(view(arr, :, :, m), molecules[m])
+    end
+    return gcmc_rigid_step!(sampler, arr, box, rng; kwargs...)
+end
+
 end # module GrandCanonical

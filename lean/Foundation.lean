@@ -8,3 +8,6 @@ import Foundation.Witness
 import Foundation.Shadow
 import Foundation.TernarySymplectic
 import Foundation.TernaryWeighing
+import Foundation.InteractionGraph
+import Foundation.PMEIdentity
+import Foundation.MultiGroup

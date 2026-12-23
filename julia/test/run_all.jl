@@ -85,6 +85,11 @@ const SUITES = [
     "test_gcmc_and_nemd",
     "test_enhanced_sampling",
     "test_phase9_nanotech_e2e",
+    "test_interaction_graph_and_chemistry",
+    "test_materials_and_water",
+    "test_group_summary_and_shadow",
+    "test_ensemble_gcmc_transport",
+    "test_alchemical_pme_and_hrex",
 ]
 
 """
